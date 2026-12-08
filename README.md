@@ -14,7 +14,7 @@ Three ways to run it:
 
 > **Host-based** intrusion detection and prevention. It detects on its own heuristics and, with Suricata attached (0.6.0), on signature/payload inspection — then enforces in the kernel via `nftables`. It is not an inline network appliance: it protects the machine it runs on, not a segment, and it does not sit in the forwarding path.
 
-Linux port of the original Windows WPF Network Sentinel. Platform layers use `/proc/net`, `ss`, conntrack netlink, `nftables`/`iptables` (elevated via **pkexec**), and XDG data paths. Version **0.7.26**.
+Linux port of the original Windows WPF Network Sentinel. Platform layers use `/proc/net`, `ss`, conntrack netlink, `nftables`/`iptables` (elevated via **pkexec**), and XDG data paths. Version **0.7.27**.
 
 > **Use at your own risk.** Network Sentinel changes your firewall, and with auto-block turned on it blocks addresses by itself. Try it first on a machine you can reach some other way — a local screen or your provider's web console — before you rely on it over SSH. It comes as is, without warranty: see the [MIT license](LICENSE).
 
@@ -403,7 +403,11 @@ Polling `/proc/net` can only ever describe the moment the file was read — on t
 - **Block local ports** (TCP/UDP)
 - Rules go through **UFW** where it is active (it owns the chains and re-applies them on reload); otherwise a dedicated **nftables** table `inet networksentinel` when `nft` is available, or **iptables** with `NetworkSentinel-*` comments
 - Only *manages* rules owned by this app — auto-block, manual blocks and expiry never touch anything else. Since 0.7.3 the Firewall Config page can also **show and edit the rest of the host firewall** on request, but nothing automatic acts on a foreign rule
-- The rule ledger is **reconciled with the kernel at startup**: nft/iptables rules don't survive a reboot while the ledger file does, so entries with no live kernel rule are dropped instead of masquerading as active blocks (runs only when elevation is silent — root or passwordless/cached sudo — never a startup password prompt)
+- **Blocks survive reboots and firewall reloads** (0.7.27). nft/iptables rules live only in the kernel, so a reboot empties them — and so does anything that reloads the host firewall while the app runs: `systemctl restart nftables` (whose config opens with `flush ruleset`), a package upgrade that restarts it, a netfilter-persistent reload. The rule ledger (`firewall-rules.json`) does survive, and Network Sentinel writes every rule it holds back into the kernel: 15 seconds after start, then every 5 minutes (every 30 when it elevates through sudo, since each sudo run lands in the auth log this app reads). Blocks, port blocks, Firewall Config rules and the probe-log rule all come back in one privileged batch, in their original chain positions and with their original expiry. Up to 0.7.26 the startup pass *dropped* these entries instead, so every block had to be re-entered by hand after each restart
+  - What is **not** put back: a rule whose expiry has passed; an **auto-block** whose address has since been allowlisted, become a configured resolver or a VPN endpoint, or logged in over SSH (the same gates auto-block applies, so a reboot cannot lock out an operator); a rule this host no longer has a tool to write (`ip6tables` removed, say); and one the kernel refused three passes running. Those leave the ledger, and the reason is written to stderr — `journalctl -u networksentinel-web` for the service. Blocks made **by hand always come back**
+  - To lift a block, unblock it in the app. Deleting it with `nft`/`iptables` by hand, or flushing the ruleset, only lasts until the next pass
+  - Rules UFW owns are left to UFW, which reloads its own on boot
+  - Runs only when elevation is silent — root, `CAP_NET_ADMIN` (the shipped systemd unit), or passwordless/cached sudo — never a password prompt from a timer. On a desktop that elevates through pkexec, click **Authorize firewall** after a reboot and the next pass runs within a minute
 - Block rules are created as an `-In`/`-Out` pair and **removed together** in one click (config rules are never paired, so their names are exempt from that)
 - Your own rules, written on the **Firewall Config** page (0.7.0) — see below
 - **App-minted blocks always win** (0.7.0): auto-block and manual blocks are *inserted at the head* of their chain while config rules are *appended*, so a config `Allow` can never reopen an address auto-block just shut
@@ -809,17 +813,17 @@ first. The build is self-contained — the server needs no .NET runtime.
 
 ```bash
 # build machine
-scp dist/networksentinel-0.7.26-linux-x64.install.sh user@server:
+scp dist/networksentinel-0.7.27-linux-x64.install.sh user@server:
 
 # server
-chmod +x networksentinel-0.7.26-linux-x64.install.sh
-sudo ./networksentinel-0.7.26-linux-x64.install.sh --web-service
+chmod +x networksentinel-0.7.27-linux-x64.install.sh
+sudo ./networksentinel-0.7.27-linux-x64.install.sh --web-service
 ```
 
 Confirm the installer is current before using root:
 
 ```bash
-./networksentinel-0.7.26-linux-x64.install.sh --help
+./networksentinel-0.7.27-linux-x64.install.sh --help
 # Should list: --web-service
 ```
 
@@ -871,8 +875,8 @@ sudo ./….install.sh --web-service --port 18765
 ./….install.sh --user --desktop-shortcut    # ~/.local + icon on the Desktop
 
 # classic tarball
-tar xzf networksentinel-0.7.26-linux-x64.tar.gz
-cd networksentinel-0.7.26-linux-x64
+tar xzf networksentinel-0.7.27-linux-x64.tar.gz
+cd networksentinel-0.7.27-linux-x64
 sudo ./install.sh --web-service
 ```
 
