@@ -79,6 +79,9 @@ public sealed class SentinelCore : IDisposable
         // Nor the address someone administers this machine from over SSH: logged in now
         // (utmp), logged in recently (sshd's "Accepted" lines), or this very session.
         Prevention.IsSshOperator = SshShield.IsShielded;
+        // A reboot or a firewall reload empties the kernel; the ledger puts the rules back,
+        // except an auto-block that one of the gates above would now refuse.
+        Firewall.RestoreGuard = Prevention.WhyNotRestore;
         Monitor.SshLoginSucceeded = SshShield.RecordLogin;
         SshShield.RecordCurrentProcessSession();
         // Every batch is enforced before any warning about it goes out, so an alert that

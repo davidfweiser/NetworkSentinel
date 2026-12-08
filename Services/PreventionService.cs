@@ -391,7 +391,7 @@ public sealed class PreventionService
                 continue;
             }
 
-            var reason = $"Auto-block · {threat.LevelText} · {threat.TypeText}: {threat.Title}";
+            var reason = $"{AutoBlockReasonPrefix}{threat.LevelText} · {threat.TypeText}: {threat.Title}";
             var result = _firewall.BlockIp(ip, direction, reason, expiresAfter: _firewall.AutoBlockExpiry);
 
             if (result.Success)
@@ -674,6 +674,45 @@ public sealed class PreventionService
             _recentBlocks.Enqueue(now);
             return true;
         }
+    }
+
+    /// <summary>
+    /// Opens the description of every rule auto-block writes, which is how a ledger entry
+    /// is told apart from a block someone made by hand.
+    /// </summary>
+    public const string AutoBlockReasonPrefix = "Auto-block · ";
+
+    /// <summary>Whether a ledger entry was written by auto-block rather than by hand.</summary>
+    public static bool IsAutoBlockRule(FirewallRuleInfo rule)
+        => rule.Kind == FirewallRuleKind.IpBlock &&
+           rule.Description.StartsWith(AutoBlockReasonPrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Why an auto-block the kernel lost (a reboot, a firewall reload) should not be
+    /// written back, or null to restore it. The gates are the ones auto-block applies
+    /// before a first block that can change while the rule is gone: the address may have
+    /// been allowlisted, become a resolver or a VPN peer, or someone may have logged in
+    /// over SSH from it — and restoring the block then would lock them out. A block made
+    /// by hand is the operator's decision and always comes back.
+    /// </summary>
+    public string? WhyNotRestore(FirewallRuleInfo rule)
+    {
+        if (!IsAutoBlockRule(rule))
+            return null;
+        if (!FirewallService.TryNormalizeIp(rule.RemoteAddresses, out var ip, out _))
+            return null;
+
+        if (_allowlist.IsAllowed(ip, out _))
+            return "auto-block, and the address is allowlisted now";
+        if (LocalAddresses.IsOwnAddress(ip))
+            return "auto-block, and the address is now one of this machine's own";
+        if (IsConfiguredResolver(ip))
+            return "auto-block, and the address is now a DNS resolver this machine uses";
+        if (IsProtectedAddress is { } externallyProtected && externallyProtected(ip))
+            return "auto-block, and the address is now a VPN tunnel endpoint";
+        if (IsSshOperator is { } sshOperator && sshOperator(ip, null))
+            return "auto-block, and someone has since logged in over SSH from the address";
+        return null;
     }
 
     /// <summary>Resolver files, read in order: the stub file and systemd-resolved's real upstreams.</summary>
