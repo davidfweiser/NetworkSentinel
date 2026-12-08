@@ -64,7 +64,7 @@ public static class DnsFilterSetup
             {
                 Path.Combine(baseDir, "setup-dns-filter.ps1"),
                 Path.Combine(baseDir, "scripts", "setup-dns-filter.ps1"),
-                // A source checkout runs out of bin\Debug\net8.0-windows\, three deep.
+                // A source checkout runs out of bin\Debug\net10.0-windows\, three deep.
                 Path.Combine(baseDir, "..", "..", "..", "scripts", "setup-dns-filter.ps1")
             };
 
