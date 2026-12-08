@@ -18,9 +18,11 @@ namespace NetworkSentinel.Services;
 /// "Event Log Readers" group. Without it the monitor degrades to "unavailable"
 /// and says so in <see cref="Status"/>; nothing else in the app is affected.
 ///
-/// Successful remote logons (4624) are read too. One clears its address's failure
-/// count, and each is reported through <see cref="SuccessfulLogin"/> so auto-block
-/// leaves the operator's own address alone (see <see cref="RemoteLogonShield"/>).
+/// Successful remote logons (4624) are read too. One clears its address's failures
+/// against the account that logged on — only those — and each is reported through
+/// <see cref="SuccessfulLogin"/> so auto-block leaves the operator's own address alone
+/// (see <see cref="RemoteLogonShield"/>). The ones the log still holds from before this
+/// process started are read back once, through <see cref="EarlierLogonsRead"/>.
 ///
 /// The Linux build reads journald / auth.log for the same signal; the threat
 /// events, thresholds, and cooldowns are deliberately identical so both
@@ -43,13 +45,30 @@ public sealed class AuthLogMonitor : IDisposable
     // (see RemoteLogonTypes) from a real address by someone other than ANONYMOUS
     // LOGON: on a file server the unfiltered event fires for every share access and
     // every service start, and would all be parsed only to be thrown away.
-    private const string SecurityQuery =
-        "*[System[(EventID=4625 or EventID=4771)] or " +
-        "(System[EventID=4624] and EventData[" +
+    private const string RemoteLogonData =
+        "EventData[" +
         "(Data[@Name='LogonType']='3' or Data[@Name='LogonType']='7' or " +
         "Data[@Name='LogonType']='8' or Data[@Name='LogonType']='10') and " +
         "Data[@Name='IpAddress']!='-' and Data[@Name='IpAddress']!='127.0.0.1' and " +
-        "Data[@Name='IpAddress']!='::1' and Data[@Name='TargetUserSid']!='S-1-5-7'])]";
+        "Data[@Name='IpAddress']!='::1' and Data[@Name='TargetUserSid']!='S-1-5-7']";
+
+    internal const string SecurityQuery =
+        "*[System[(EventID=4625 or EventID=4771)] or " +
+        "(System[EventID=4624] and " + RemoteLogonData + ")]";
+
+    /// <summary>
+    /// The same remote logons, back as far as <see cref="RemoteLogonShield.RememberFor"/>
+    /// reaches (timediff counts milliseconds).
+    /// </summary>
+    internal static readonly string EarlierLogonsQuery =
+        $"*[System[EventID=4624 and TimeCreated[timediff(@SystemTime) <= {(long)RemoteLogonShield.RememberFor.TotalMilliseconds}]] " +
+        $"and {RemoteLogonData}]";
+
+    /// <summary>
+    /// The most records read back at start. Newest first, so on a file server, where every
+    /// share access is a network logon, it is the oldest that go unread.
+    /// </summary>
+    private const int MaxEarlierLogonsRead = 10_000;
 
     /// <summary>
     /// The logon types a remote party produces: 3 network (SMB, WinRM, and the NLA step
@@ -66,10 +85,19 @@ public sealed class AuthLogMonitor : IDisposable
     private const string SecurityAuditingProvider = "Microsoft-Windows-Security-Auditing";
 
     /// <summary>
-    /// Called with the client address of every successful remote logon — see
+    /// Called with the client address and account of every successful remote logon — see
     /// <see cref="RemoteLogonShield"/>.
     /// </summary>
-    public Action<string>? SuccessfulLogin { get; set; }
+    public Action<string, string>? SuccessfulLogin { get; set; }
+
+    /// <summary>
+    /// Called once per <see cref="Start"/>, off its thread, with the remote logons the
+    /// Security log still holds from the last <see cref="RemoteLogonShield.RememberFor"/>,
+    /// each with its own time. A session that began before this process did would
+    /// otherwise not count until its next logon — on a fresh install, that is the session
+    /// the installer was run from.
+    /// </summary>
+    public Action<IEnumerable<(string Ip, string Account, DateTime AtUtc)>>? EarlierLogonsRead { get; set; }
 
     private readonly object _gate = new();
     private readonly Dictionary<string, IpFailures> _failures = new(StringComparer.OrdinalIgnoreCase);
@@ -117,6 +145,7 @@ public sealed class AuthLogMonitor : IDisposable
             }
 
             _status = "Watching Windows Security log (failed logons 4625 / 4771, remote logons 4624)";
+            _ = Task.Run(ReadEarlierLogons);
         }
         catch (UnauthorizedAccessException)
         {
@@ -215,28 +244,61 @@ public sealed class AuthLogMonitor : IDisposable
         }
     }
 
+    /// <summary>
+    /// Reads back the remote logons the Security log holds from the last
+    /// <see cref="RemoteLogonShield.RememberFor"/> and hands them to
+    /// <see cref="EarlierLogonsRead"/>. Only successes are read: a failure from before
+    /// this process started is history, not an attack in progress.
+    /// </summary>
+    private void ReadEarlierLogons()
+    {
+        var found = new List<(string Ip, string Account, DateTime AtUtc)>();
+        try
+        {
+            var query = new EventLogQuery("Security", PathType.LogName, EarlierLogonsQuery)
+            {
+                ReverseDirection = true,
+                TolerateQueryErrors = true
+            };
+            using var reader = new EventLogReader(query);
+            for (var read = 0; read < MaxEarlierLogonsRead; read++)
+            {
+                using var record = reader.ReadEvent();
+                if (record == null) break;
+                if (record.TimeCreated is not { } at) continue;
+                if (TryReadSuccessfulLogon(record.ToXml(), out var ip, out var account))
+                    found.Add((ip, account, at.ToUniversalTime()));
+            }
+        }
+        catch
+        {
+            // The live subscription is what matters; this only fills in the past, and
+            // whatever was read before a failure still counts.
+        }
+
+        if (found.Count == 0) return;
+        try { EarlierLogonsRead?.Invoke(found); }
+        catch { /* the shield's bookkeeping must never take the monitor down */ }
+    }
+
     /// <summary>Parses one Security-log event XML payload; internal for tests / manual replay.</summary>
     internal void ProcessRecord(string eventXml, int eventId, DateTime now)
     {
+        if (eventId == 4624)
+        {
+            if (TryReadSuccessfulLogon(eventXml, out var who, out var account))
+                RecordSuccess(who, account, now);
+            return;
+        }
+
         string ip, user;
         try
         {
-            var doc = XDocument.Parse(eventXml);
-            var ns = doc.Root?.Name.Namespace ?? XNamespace.None;
-            string Data(string name) => doc.Descendants(ns + "Data")
-                .FirstOrDefault(d => (string?)d.Attribute("Name") == name)?.Value ?? "";
-
-            ip = NormalizeEventIp(Data("IpAddress"));
-            user = Data("TargetUserName").Trim();
+            var data = EventData(XDocument.Parse(eventXml));
+            ip = NormalizeEventIp(data("IpAddress"));
+            user = data("TargetUserName").Trim();
             if (eventId == 4771 && string.IsNullOrEmpty(user))
-                user = Data("ServiceName").Trim();
-
-            if (eventId == 4624)
-            {
-                var provider = (string?)doc.Descendants(ns + "Provider").FirstOrDefault()?.Attribute("Name") ?? "";
-                if (!IsAuthenticatedRemoteLogon(provider, Data("LogonType"), Data("TargetUserSid")))
-                    return;
-            }
+                user = data("ServiceName").Trim();
         }
         catch
         {
@@ -244,11 +306,43 @@ public sealed class AuthLogMonitor : IDisposable
         }
 
         if (string.IsNullOrEmpty(ip)) return;
+        RecordFailure(ip, user, now);
+    }
 
-        if (eventId == 4624)
-            RecordSuccess(ip, now);
-        else
-            RecordFailure(ip, user, now);
+    /// <summary>
+    /// Reads a 4624 that is someone having authenticated from another machine: its client
+    /// address and the account that logged on. False for any other 4624, and for one with
+    /// no client address to shield.
+    /// </summary>
+    internal static bool TryReadSuccessfulLogon(string eventXml, out string ip, out string account)
+    {
+        ip = account = "";
+        try
+        {
+            var doc = XDocument.Parse(eventXml);
+            var ns = doc.Root?.Name.Namespace ?? XNamespace.None;
+            if (doc.Descendants(ns + "EventID").FirstOrDefault()?.Value.Trim() != "4624")
+                return false;
+            var data = EventData(doc);
+            var provider = (string?)doc.Descendants(ns + "Provider").FirstOrDefault()?.Attribute("Name") ?? "";
+            if (!IsAuthenticatedRemoteLogon(provider, data("LogonType"), data("TargetUserSid")))
+                return false;
+            ip = NormalizeEventIp(data("IpAddress"));
+            account = data("TargetUserName").Trim();
+        }
+        catch
+        {
+            return false;
+        }
+        return ip.Length > 0;
+    }
+
+    /// <summary>A lookup of an event's named Data fields; "" for one it does not carry.</summary>
+    private static Func<string, string> EventData(XDocument doc)
+    {
+        var ns = doc.Root?.Name.Namespace ?? XNamespace.None;
+        return name => doc.Descendants(ns + "Data")
+            .FirstOrDefault(d => (string?)d.Attribute("Name") == name)?.Value ?? "";
     }
 
     /// <summary>
@@ -274,19 +368,28 @@ public sealed class AuthLogMonitor : IDisposable
     }
 
     /// <summary>
-    /// A successful remote logon. Its address's failure count is cleared — whoever was
-    /// mistyping a password has now typed it — and the address is reported so auto-block
-    /// can leave it alone.
+    /// A successful remote logon. Its address's failures against the account that logged
+    /// on are cleared — whoever was mistyping that password has now typed it — and the
+    /// address is reported so auto-block can leave it alone.
     /// </summary>
-    private void RecordSuccess(string ip, DateTime now)
+    private void RecordSuccess(string ip, string account, DateTime now)
     {
         lock (_gate)
         {
             PruneLocked(now);
-            _failures.Remove(ip);
+            // Only that account's failures. A logon as one account says nothing about
+            // guesses at another: clearing them all let anyone with a logon here keep
+            // resetting the count while trying Administrator's password from the same address.
+            var key = RemoteLogonShield.AccountKey(account);
+            if (key.Length > 0 && _failures.TryGetValue(ip, out var f))
+            {
+                f.ForgetAttemptsOn(key);
+                if (f.Attempts.Count == 0)
+                    _failures.Remove(ip);
+            }
         }
 
-        try { SuccessfulLogin?.Invoke(ip); }
+        try { SuccessfulLogin?.Invoke(ip, account); }
         catch { /* the shield's bookkeeping must never take the subscription down */ }
     }
 
@@ -323,10 +426,9 @@ public sealed class AuthLogMonitor : IDisposable
             }
 
             f.LastSeen = now;
-            f.Attempts.Enqueue(now);
-            if (!string.IsNullOrWhiteSpace(user) && user != "-")
-                f.Users.Add(user);
-            while (f.Attempts.Count > 0 && now - f.Attempts.Peek() > Window)
+            var named = string.IsNullOrWhiteSpace(user) || user == "-" ? "" : user;
+            f.Attempts.Enqueue((now, named));
+            while (f.Attempts.Count > 0 && now - f.Attempts.Peek().At > Window)
                 f.Attempts.Dequeue();
 
             var count = f.Attempts.Count;
@@ -341,8 +443,14 @@ public sealed class AuthLogMonitor : IDisposable
                 return;
             _lastEmit[emitKey] = now;
 
-            var users = f.Users.Count > 0
-                ? $" Accounts tried: {string.Join(", ", f.Users.Take(8))}{(f.Users.Count > 8 ? ", …" : "")}."
+            // The accounts of the attempts in this window, as typed. Auto-block holds back a
+            // remote operator's address only when every one of them has logged on from it.
+            var accounts = f.Attempts.Select(a => a.Account)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var shown = accounts.Where(a => a.Length > 0).ToList();
+            var users = shown.Count > 0
+                ? $" Accounts tried: {string.Join(", ", shown.Take(8))}{(shown.Count > 8 ? ", …" : "")}."
                 : "";
             _pending.Add(new ThreatEvent
             {
@@ -353,7 +461,8 @@ public sealed class AuthLogMonitor : IDisposable
                 Title = $"{count} failed logons in {Window.TotalMinutes:0} min",
                 Detail = $"{ip} produced {count} failed Windows logon attempts within {Window.TotalMinutes:0} minutes.{users}",
                 Origin = "Origin resolving…",
-                Method = "Windows Security log (failed logon 4625 / 4771)"
+                Method = "Windows Security log (failed logon 4625 / 4771)",
+                AccountsTried = accounts
             });
         }
     }
@@ -388,8 +497,22 @@ public sealed class AuthLogMonitor : IDisposable
 
     private sealed class IpFailures
     {
-        public Queue<DateTime> Attempts { get; } = new();
-        public HashSet<string> Users { get; } = new(StringComparer.Ordinal);
+        /// <summary>Counted attempts, each with the account it named as typed ("" when none).</summary>
+        public Queue<(DateTime At, string Account)> Attempts { get; } = new();
         public DateTime LastSeen { get; set; }
+
+        /// <summary>
+        /// Drops the attempts against the account <paramref name="key"/> names (see
+        /// <see cref="RemoteLogonShield.AccountKey"/>), keeping the rest in order.
+        /// </summary>
+        public void ForgetAttemptsOn(string key)
+        {
+            var keep = Attempts
+                .Where(a => !string.Equals(RemoteLogonShield.AccountKey(a.Account), key, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            Attempts.Clear();
+            foreach (var attempt in keep)
+                Attempts.Enqueue(attempt);
+        }
     }
 }

@@ -322,6 +322,14 @@ public sealed class ThreatEvent : INotifyPropertyChanged
     /// </summary>
     public string? AutoBlockHoldReason { get; init; }
 
+    /// <summary>
+    /// For a failed-logon burst: the accounts its attempts named, as typed, within the
+    /// burst's window. An empty string stands for an attempt whose event named none. Lets
+    /// auto-block tell an operator's own typos from someone with a logon here trying other
+    /// accounts; null for every other kind of threat.
+    /// </summary>
+    public IReadOnlyList<string>? AccountsTried { get; init; }
+
     /// <summary>Mutable so async geo lookups can patch it in place after creation.</summary>
     public string Origin
     {

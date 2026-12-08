@@ -76,11 +76,12 @@ public sealed class SentinelCore : IDisposable
         // A VPN peer's public endpoint must never be auto-blocked — that kills the tunnel.
         // Covers WireGuard peers and IPSec (site-to-site included) alike.
         Prevention.IsProtectedAddress = Monitor.IsVpnTunnelEndpoint;
-        // Nor the address someone administers this machine from: logged on over Remote
-        // Desktop now, logged on remotely in the last 30 days (Security log 4624), or the
+        // Nor the address someone administers this machine from: logged on remotely in the
+        // last 30 days (Security log 4624, as it happens and read back at start), or the
         // SSH session this very process runs in.
         Prevention.IsRemoteLogonAddress = LogonShield.IsShielded;
         Monitor.RemoteLogonSucceeded = LogonShield.RecordLogin;
+        Monitor.EarlierRemoteLogonsRead = LogonShield.RecordLogins;
         LogonShield.RecordCurrentProcessSession();
         // Every batch is enforced before any warning about it goes out, so an alert that
         // names an address can also say whether that address is being blocked.

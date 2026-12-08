@@ -238,12 +238,22 @@ public sealed class PreventionService
     public Func<string, bool>? IsProtectedAddress { get; set; }
 
     /// <summary>
-    /// Whether someone is logged on to this machine from an address now, or logged on from
-    /// it recently — see <see cref="RemoteLogonShield"/>. Such an address is not
-    /// auto-blocked: a burst of mistyped passwords from the operator's own address used to
-    /// be enough to firewall them off the machine for a day.
+    /// Whether someone logged on to this machine remotely from an address recently — see
+    /// <see cref="RemoteLogonShield"/>. Such an address is not auto-blocked: a burst of
+    /// mistyped passwords from the operator's own address used to be enough to firewall
+    /// them off the machine for a day. The second argument is null for most threats; for a
+    /// failed-logon burst it is the accounts the burst tried, and the address is held back
+    /// only if every one of them has logged on from it (see <see cref="ShieldAccounts"/>).
     /// </summary>
-    public Func<string, bool>? IsRemoteLogonAddress { get; set; }
+    public Func<string, IReadOnlyCollection<string>?, bool>? IsRemoteLogonAddress { get; set; }
+
+    /// <summary>
+    /// The accounts a remote-logon check is limited to: those a failed-logon burst tried,
+    /// so a logon as one account does not excuse guesses at another (Administrator, say)
+    /// from the same address. Null — any logon counts — for every other threat.
+    /// </summary>
+    private static IReadOnlyCollection<string>? ShieldAccounts(ThreatEvent threat) =>
+        threat.Type == ThreatType.FailedLogonBurst ? threat.AccountsTried ?? Array.Empty<string>() : null;
 
     /// <summary>Addresses currently blocked by rules this app owns.</summary>
     public IReadOnlySet<string> BlockedIps
@@ -497,7 +507,7 @@ public sealed class PreventionService
         if (IsProtectedAddress is { } externallyProtected && externallyProtected(ip))
             return new EnforcementStatus(BlockState.NotBlocked, "Not blocked — protected endpoint (blocking it would cut a VPN tunnel)");
 
-        if (IsRemoteLogonAddress is { } remoteLogon && remoteLogon(ip))
+        if (IsRemoteLogonAddress is { } remoteLogon && remoteLogon(ip, ShieldAccounts(threat)))
             return new EnforcementStatus(BlockState.NotBlocked, "Not blocked — someone logs on to this machine remotely from this address");
 
         lock (_gate)
@@ -603,19 +613,22 @@ public sealed class PreventionService
             return false;
         }
 
-        if (IsRemoteLogonAddress is { } remoteLogon && remoteLogon(normalized))
+        if (IsRemoteLogonAddress is { } remoteLogon && remoteLogon(normalized, ShieldAccounts(threat)))
         {
             // Said out loud for the same reason as the tunnel shield: a threat was raised and
             // nothing was done about it, and the operator should know why.
             if (ShouldNote(normalized))
             {
+                var asWhom = threat.Type == ThreatType.FailedLogonBurst
+                    ? " as every account these attempts tried"
+                    : "";
                 heldBack = new PreventionDecision
                 {
                     Ip = normalized,
                     Action = PreventionAction.Skipped,
-                    Message = $"Not blocking {normalized} ({threat.LevelText}: {threat.Title}) — someone is logged on to " +
-                              $"this machine from it (Remote Desktop, SMB, WinRM or SSH), or logged on within the last " +
-                              $"{RemoteLogonShield.RememberFor.TotalDays:0} days. Blocking it could lock you out. " +
+                    Message = $"Not blocking {normalized} ({threat.LevelText}: {threat.Title}) — someone logged on to " +
+                              $"this machine from it (Remote Desktop, SMB, WinRM or SSH) within the last " +
+                              $"{RemoteLogonShield.RememberFor.TotalDays:0} days{asWhom}. Blocking it could lock you out. " +
                               "Block it manually if you mean to.",
                     Threat = threat
                 };
