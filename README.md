@@ -12,7 +12,7 @@ Three ways to run it (same idea as the Linux build):
 
 > **iPhone and iPad: optional.** [Network Sentinel for iOS](https://github.com/davidfweiser/NetworkSentinel-iOS) is a companion app that signs in to a server running the web UI and shows and controls it from your phone. Network Sentinel does not need it to operate: everything it monitors, detects and blocks runs on the host, and each of the three modes above works on its own.
 
-> Awareness / monitoring tooling — not a full IDS/IPS replacement. Version **0.7.25**.
+> Awareness / monitoring tooling — not a full IDS/IPS replacement. Version **0.7.26**.
 
 > **Use at your own risk.** Network Sentinel changes your firewall, and with auto-block turned on it blocks addresses by itself. Try it first on a machine you can reach some other way — a local screen or your provider's or hypervisor's console — before you rely on it over Remote Desktop. It comes as is, without warranty: see the [MIT license](LICENSE).
 
@@ -44,6 +44,17 @@ The web console on a Windows server. Every address in these is from a range rese
 </table>
 
 ---
+
+## What's new in 0.7.26
+
+The auto-block fix from Linux 0.7.26.
+
+| Area | What changed |
+|------|--------------|
+| **A remote logon vouches for its own account only** | 0.7.25 kept the address of anyone who logs on remotely from being auto-blocked, but any logon vouched for every account. Someone with a logon here could guess Administrator's password from the same address and never be blocked, because each of their own logons also cleared the failure count. A logon now clears only the failures against its own account. A failed-logon burst is held back only if every account it tried has logged on from that address; any other threat from it still is, as before. Accounts are matched by name in any letter case and however they were typed, so `alice`, `CONTOSO\alice` and `alice@contoso.com` are one account. `remote-logons.json` now records the account as well, so an older file is set aside: it cannot say whose logons it vouches for. See [the gates](#prevention-engine). |
+| **The Remote Desktop client's word is no longer taken** | 0.7.25 also shielded the client address of each live Remote Desktop session. Windows takes that address from the RDP client itself, and Microsoft says not to use it to authenticate anyone, so a modified client could shield any address it named. Behind NAT it was the client's private address anyway. Instead, when logon monitoring starts, the remote logons the Security log still holds from the last 30 days are read back. Their addresses come from Windows rather than the client, so a session that began before the app did, the one an install was run from, say, still counts. |
+
+Linux 0.7.27, on a branch there and not yet released, writes the firewall rules a reboot or a firewall reload took out back into the kernel. It has no Windows counterpart. Windows Firewall keeps rules in its own store across reboots, and this build keeps no rule list of its own to restore from: a rule deleted outside the app is taken as deleted. See [Firewall & block](#firewall--block).
 
 ## What's new in 0.7.25
 
@@ -336,7 +347,7 @@ Heuristics flag patterns such as:
 - Multi-port scans / reconnaissance — fast (45 s window) **and slow/paced** (10 min window, catches `nmap -T1`-style scans)
 - **Scans of closed ports** (opt-in) — Windows Firewall drops those SYNs before the TCP stack sees them, so they never appear as connections; with dropped-packet logging on, a log watcher turns them into alerts within seconds
 - RDP, SSH, and SMB hammering
-- **Failed logon bursts** from the Windows Security event log (4625 / 4771) — catches RDP/SMB/WinRM brute-force even when it reuses one TCP session or paces below the connection-rate thresholds. A successful remote logon (4624) from the address clears the attempts against the account that logged on — only those, so a logon as one account does not wipe out guesses at another, such as Administrator. An account is matched by name in any letter case and however it was typed (`alice`, `CONTOSO\alice`, `alice@contoso.com`)
+- **Failed logon bursts** from the Windows Security event log (4625 / 4771) — catches RDP/SMB/WinRM brute-force even when it reuses one TCP session or paces below the connection-rate thresholds. A successful remote logon (4624) from the address clears the attempts against the account that logged on — only those (0.7.26), so a logon as one account does not wipe out guesses at another, such as Administrator. An account is matched by name in any letter case and however it was typed (`alice`, `CONTOSO\alice`, `alice@contoso.com`)
 - Sensitive-port probing (admin, DB, remote access)
 - Short-lived / transitional TCP bursts
 - **Outbound beaconing** — regular-interval new sessions to an uncommon remote port (C2 "calling home" signature); common client ports and LAN peers are excluded
@@ -390,7 +401,7 @@ Gates, in order — a threat must clear all of them before a rule is written:
 | Not this machine | A detector that attributes a threat to the wrong end of a flow can never firewall the host off from itself — matters most on a cloud VM whose own address is public |
 | Not a configured resolver | A DNS server one of this machine's adapters is set to use is never auto-blocked — the block would take name resolution with it |
 | Not a WireGuard tunnel endpoint | A peer's public endpoint is where its tunnel packets come from; blocking it does not drop an attacker, it drops the tunnel and everything reached through it. Independent of the WireGuard *monitoring* setting, and remembered for 24 h — see [tunnel endpoints are never auto-blocked](#tunnel-endpoints-are-never-auto-blocked) |
-| Not a remote-logon address (0.7.25) | An address that logged on to this machine remotely in the last 30 days (Security-log 4624 of type network, unlock, network-cleartext or Remote Desktop — never ANONYMOUS LOGON or Guest — remembered with the account in `remote-logons.json`), or that this process's own SSH session comes from. Logons are read as they happen, and read back from the Security log when logon monitoring starts, so a session that began before the app did still counts. An address counts only once it has authenticated — a brute-forcer's connections are established TCP too. A failed-logon burst from it is held back only if every account the burst tried has logged on from that address: a logon as `alice` covers `alice`'s typos, not guesses at `Administrator` or at a mistyped account name. Remote Desktop's own session list is not read: the client address it reports comes from the client, and Microsoft says not to use it to authenticate anyone. OpenSSH logons are otherwise not seen: the Security log records them without the client's address. A threat against one is reported with the reason, and the address can still be blocked by hand |
+| Not a remote-logon address (0.7.25) | An address that logged on to this machine remotely in the last 30 days (Security-log 4624 of type network, unlock, network-cleartext or Remote Desktop — never ANONYMOUS LOGON or Guest — remembered with the account in `remote-logons.json`), or that this process's own SSH session comes from. Logons are read as they happen, and read back from the Security log when logon monitoring starts (0.7.26), so a session that began before the app did still counts. An address counts only once it has authenticated — a brute-forcer's connections are established TCP too. A failed-logon burst from it is held back only if every account the burst tried has logged on from that address (0.7.26): a logon as `alice` covers `alice`'s typos, not guesses at `Administrator` or at a mistyped account name. Remote Desktop's own session list is not read (0.7.26): the client address it reports comes from the client, and Microsoft says not to use it to authenticate anyone. OpenSSH logons are otherwise not seen: the Security log records them without the client's address. A threat against one is reported with the reason, and the address can still be blocked by hand |
 | Not protected | See lockout protection below |
 | Not already blocked | No duplicate rules |
 | Not suppressed | An address you deliberately released stays released for 24 h |
@@ -637,6 +648,7 @@ Give a control token only to a bot you run yourself. If the bot passes threats t
 - **Auto-block** on/off with minimum severity (`Medium` / `High` / `Critical`)
 - Removing/unblocking a rule **suppresses auto-block for that IP for 24 h** (persisted), so removed rules stay gone across restarts
 - **Auto-block expiry** (1 h … 7 days, or never; 24 h on a new install since 0.7.19) — an expired address stops counting as blocked immediately; the `netsh` rule itself is deleted by a background sweep, which needs the app to be running elevated. Manual blocks are always permanent
+- **Blocks survive reboots** without any help: Windows Firewall keeps rules in its own store, and this build reads its blocks back from there rather than from a list of its own. So there is nothing to restore after a restart. The Linux build has to write its nft/iptables rules back from its ledger (Linux 0.7.27). A rule deleted outside the app stays deleted
 - The expiry side-file is **reconciled with the firewall at startup**: a rule deleted outside the app (wf.msc, Group Policy, another administrator) would otherwise leave its expiry entry behind forever, and the sweep would retry a delete every minute for a rule that is already gone. Listing rules needs no elevation, so this never raises a UAC prompt at startup
 - Settings stored machine-wide in `%ProgramData%\NetworkSentinel\settings.json` — shared by the GUI, TUI, and the web service (which runs as SYSTEM); falls back to `%LocalAppData%` if ProgramData is not writable
 - **Run as Admin** when elevation is required
@@ -770,7 +782,7 @@ Environment variables: `NETWORKSENTINEL_TUI=1`, `NETWORKSENTINEL_WEB=1`.
 Prebuilt packages are attached to each Windows release on [GitHub Releases](https://github.com/davidfweiser/NetworkSentinel/releases), under tags named `windows-v<version>`. Tags named `linux-v<version>` (and the older plain `v<version>`) are Linux builds. Each file comes with a `.sha256`, so check the download before running it:
 
 ```powershell
-Get-FileHash .\NetworkSentinel-windows-server-x64-0.7.25.install.cmd -Algorithm SHA256
+Get-FileHash .\NetworkSentinel-windows-server-x64-0.7.26.install.cmd -Algorithm SHA256
 ```
 
 To build your own instead, do it **on a dev PC** that has the .NET 8 SDK:
@@ -796,11 +808,11 @@ Because the runtime travels inside the package, it is only as current as the bui
 
 ```powershell
 # Copy the .install.cmd to the server, then run it (UAC prompt if not elevated):
-.\NetworkSentinel-windows-server-x64-0.7.25.install.cmd
+.\NetworkSentinel-windows-server-x64-0.7.26.install.cmd
 # optional port:
-.\NetworkSentinel-windows-server-x64-0.7.25.install.cmd -Port 18765
+.\NetworkSentinel-windows-server-x64-0.7.26.install.cmd -Port 18765
 # unpack without installing:
-.\NetworkSentinel-windows-server-x64-0.7.25.install.cmd --extract-only
+.\NetworkSentinel-windows-server-x64-0.7.26.install.cmd --extract-only
 ```
 
 The one-file installer is a `.cmd`, not a `.ps1`: `cmd.exe` stops reading the script at `exit /b`, so the ZIP appended to it is never parsed. PowerShell tokenizes an entire `-File` script before running any of it, and the cost on appended binary is quadratic (16 MB ≈ 5½ minutes) before it fails to parse at all — so the shell-style "payload after exit" trick only works with a `cmd` entry point.
