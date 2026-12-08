@@ -155,11 +155,21 @@ public sealed class NetworkMonitorService : IDisposable
     /// <summary>State of the auth-log source (Security channel, or why it is unavailable).</summary>
     public string AuthLogStatus => _authLog.Status;
 
-    /// <summary>Called with the client address of each successful remote logon (Security log 4624).</summary>
-    public Action<string>? RemoteLogonSucceeded
+    /// <summary>Called with the client address and account of each successful remote logon (Security log 4624).</summary>
+    public Action<string, string>? RemoteLogonSucceeded
     {
         get => _authLog.SuccessfulLogin;
         set => _authLog.SuccessfulLogin = value;
+    }
+
+    /// <summary>
+    /// Called when logon monitoring starts with the remote logons the Security log still
+    /// holds from the last 30 days, each with its own time.
+    /// </summary>
+    public Action<IEnumerable<(string Ip, string Account, DateTime AtUtc)>>? EarlierRemoteLogonsRead
+    {
+        get => _authLog.EarlierLogonsRead;
+        set => _authLog.EarlierLogonsRead = value;
     }
 
     private bool _probeMonitoringEnabled;
