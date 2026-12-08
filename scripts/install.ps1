@@ -45,7 +45,7 @@ Write-Host "  Target  : $InstallDir"
 Write-Host ""
 
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
-    throw ".NET SDK not found. Install .NET 8 SDK from https://dotnet.microsoft.com/download"
+    throw ".NET SDK not found. Install .NET 10 SDK from https://dotnet.microsoft.com/download"
 }
 
 Write-Host "Publishing Release win-x64 (framework-dependent)..." -ForegroundColor Yellow

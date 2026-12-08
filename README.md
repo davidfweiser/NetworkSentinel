@@ -47,10 +47,11 @@ The web console on a Windows server. Every address in these is from a range rese
 
 ## What's new in 0.7.26
 
-The auto-block fix from Linux 0.7.26.
+The auto-block fix from Linux 0.7.26, and the move to .NET 10 that Linux made in 0.7.25.
 
 | Area | What changed |
 |------|--------------|
+| **.NET 10** | .NET 8 reached end of support on 10 November 2026. The server package carries its own .NET, so every release after that would have shipped a Kestrel that gets no more security fixes, and Kestrel serves a console that can rewrite the firewall. The app now targets .NET 10, the current long-term-support release, supported to November 2028. The packaging script refuses to build a package on a runtime older than 10.0.15. The server package still needs nothing installed on the server. An install from source (`scripts\install.ps1`) now needs the .NET 10 Desktop and ASP.NET Core 10 runtimes. See [Requirements](#requirements). |
 | **A remote logon vouches for its own account only** | 0.7.25 kept the address of anyone who logs on remotely from being auto-blocked, but any logon vouched for every account. Someone with a logon here could guess Administrator's password from the same address and never be blocked, because each of their own logons also cleared the failure count. A logon now clears only the failures against its own account. A failed-logon burst is held back only if every account it tried has logged on from that address; any other threat from it still is, as before. Accounts are matched by name in any letter case and however they were typed, so `alice`, `CONTOSO\alice` and `alice@contoso.com` are one account. `remote-logons.json` now records the account as well, so an older file is set aside: it cannot say whose logons it vouches for. See [the gates](#prevention-engine). |
 | **The Remote Desktop client's word is no longer taken** | 0.7.25 also shielded the client address of each live Remote Desktop session. Windows takes that address from the RDP client itself, and Microsoft says not to use it to authenticate anyone, so a modified client could shield any address it named. Behind NAT it was the client's private address anyway. Instead, when logon monitoring starts, the remote logons the Security log still holds from the last 30 days are read back. Their addresses come from Windows rather than the client, so a session that began before the app did, the one an install was run from, say, still counts. |
 
@@ -730,10 +731,10 @@ Auto-block never touches allowlisted IPs. A **manual** block of an allowlisted I
 
 - **Windows 10, 11, or Windows Server** (2019/2022+)
 - For a **framework-dependent** build (what `scripts\install.ps1` produces), the target machine needs **both**:
-  - [.NET 8 **Desktop** Runtime](https://dotnet.microsoft.com/download) — the WPF GUI
-  - [ASP.NET Core 8 Runtime](https://dotnet.microsoft.com/download) — Kestrel, which serves the web console. The Desktop Runtime alone is no longer enough; without this the app fails to start. Check with `dotnet --list-runtimes`.
+  - [.NET 10 **Desktop** Runtime](https://dotnet.microsoft.com/download) — the WPF GUI
+  - [ASP.NET Core 10 Runtime](https://dotnet.microsoft.com/download) — Kestrel, which serves the web console. The Desktop Runtime alone is no longer enough; without this the app fails to start. Check with `dotnet --list-runtimes`.
   - The default **server package** (`scripts\package-server.ps1`) is self-contained and needs neither.
-- [.NET 8 SDK](https://dotnet.microsoft.com/download) to build
+- [.NET 10 SDK](https://dotnet.microsoft.com/download) to build (0.7.26 moved from .NET 8, which reached end of support in November 2026; `global.json` pins the 10.0 line)
 - **Administrator** rights to create or delete Windows Defender Firewall rules
 
 > **Linux servers:** use the `main` branch and `./scripts/package.sh` → one-file installer
@@ -785,7 +786,7 @@ Prebuilt packages are attached to each Windows release on [GitHub Releases](http
 Get-FileHash .\NetworkSentinel-windows-server-x64-0.7.26.install.cmd -Algorithm SHA256
 ```
 
-To build your own instead, do it **on a dev PC** that has the .NET 8 SDK:
+To build your own instead, do it **on a dev PC** that has the .NET 10 SDK:
 
 ```powershell
 git checkout windows
@@ -802,7 +803,7 @@ dist\*.sha256
 
 Self-contained by default — the server does **not** need the .NET SDK or a compiler (runtime is inside the package).
 
-Because the runtime travels inside the package, it is only as current as the build machine's SDK. The script reads the runtime it just published and **stops before building anything** if it is older than the latest .NET 8 security release (`$MinRuntime` in the script, 8.0.33 as of 0.7.23): update the SDK on the build machine (`dotnet --list-sdks`) and package again. Raise `$MinRuntime` with each .NET 8 security release.
+Because the runtime travels inside the package, it is only as current as the build machine's SDK. The script reads the runtime it just published and **stops before building anything** if it is older than the latest .NET 10 security release (`$MinRuntime` in the script, 10.0.15 as of 0.7.26): update the SDK on the build machine (`dotnet --list-sdks`) and package again. Raise `$MinRuntime` with each .NET 10 security release.
 
 **On the Windows server — one-file installer (recommended):**
 
@@ -960,7 +961,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-web-service.ps1
 
 ### Install (Start Menu + Desktop shortcut)
 
-From the repo root (requires [.NET 8 SDK](https://dotnet.microsoft.com/download)):
+From the repo root (requires [.NET 10 SDK](https://dotnet.microsoft.com/download)):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
@@ -985,7 +986,7 @@ This publishes the app to `%LocalAppData%\Programs\NetworkSentinel\` and creates
 
 It also copies `scripts\issue-duckdns-cert.ps1` next to the executable. That is what **Settings → Remote access → Issue certificate** runs, so the button works from an installed copy with no source tree present — see [Remote access from the desktop Settings](#remote-access-from-the-desktop-settings).
 
-> **Moving the installed folder to another machine?** This publish is framework-dependent, and since 0.5.0 it needs the **ASP.NET Core 8 Runtime** (Kestrel) as well as the **.NET 8 Desktop Runtime** — the Desktop Runtime alone is no longer enough, and the app will not start without both. The build machine already has them, because the .NET SDK ships both shared frameworks, so installing from source here just works. Confirm elsewhere with `dotnet --list-runtimes`, or use the self-contained [server package](#server-package-no-compile-on-the-server), which needs no runtime at all.
+> **Moving the installed folder to another machine?** This publish is framework-dependent, and since 0.5.0 it needs the **ASP.NET Core 10 Runtime** (Kestrel) as well as the **.NET 10 Desktop Runtime** (8 before 0.7.26) — the Desktop Runtime alone is no longer enough, and the app will not start without both. The build machine already has them, because the .NET SDK ships both shared frameworks, so installing from source here just works. Confirm elsewhere with `dotnet --list-runtimes`, or use the self-contained [server package](#server-package-no-compile-on-the-server), which needs no runtime at all.
 
 Uninstall shortcuts + install folder:
 
@@ -1004,10 +1005,10 @@ dotnet build -c Release
 Executable:
 
 ```text
-bin\Release\net8.0-windows\NetworkSentinel.exe
+bin\Release\net10.0-windows\NetworkSentinel.exe
 ```
 
-Publish (framework-dependent — target needs the Desktop **and** ASP.NET Core 8 runtimes, see [Requirements](#requirements)):
+Publish (framework-dependent — target needs the Desktop **and** ASP.NET Core 10 runtimes, see [Requirements](#requirements)):
 
 ```powershell
 dotnet publish -c Release -r win-x64 --self-contained false

@@ -15,17 +15,24 @@ permissions:
 
 jobs:
   build-and-test:
-    # WPF: net8.0-windows will not build on a Linux runner.
+    # WPF: net10.0-windows will not build on a Linux runner.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 10.0.x
 
       - name: Build app
         run: dotnet build NetworkSentinel.csproj -c Release
 
       - name: Run tests
         run: dotnet test Tests/NetworkSentinel.Tests -c Release
+
+      # The server package bundles its dependencies, so a known-vulnerable one ships to
+      # every install.
+      - name: Check for vulnerable packages
+        run: |
+          dotnet list NetworkSentinel.csproj package --vulnerable --include-transitive | Tee-Object -Variable report
+          if ($report -match 'has the following vulnerable packages') { exit 1 }

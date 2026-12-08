@@ -26,7 +26,8 @@
   Folder for artifacts (default: <repo>\dist)
 
 .PARAMETER FrameworkDependent
-  Smaller package that requires .NET 8 Desktop Runtime on the server.
+  Smaller package that requires the .NET 10 Desktop Runtime and the ASP.NET Core 10
+  Runtime on the server.
 #>
 [CmdletBinding()]
 param(
@@ -109,10 +110,12 @@ if (-not (Test-Path $exe)) {
 # SDK here ships a stale Kestrel to everyone: 0.7.20 went out on 8.0.26, after 8.0.32
 # had fixed two critical Kestrel request-smuggling flaws (CVE-2026-88092,
 # CVE-2026-70188) that the web console is exposed to. Refuse to package anything older
-# than the latest .NET 8 security release, and raise $MinRuntime whenever Microsoft
-# ships a new one. A framework-dependent package runs on the server's own .NET, so
-# there it is the server that has to be patched.
-$MinRuntime = [version]"8.0.33"
+# than the latest security release on the .NET line the app targets, and raise
+# $MinRuntime whenever Microsoft ships a new one. .NET 8 left support on 2026-11-10, so
+# the app moved to .NET 10 (LTS, supported to November 2028). A framework-dependent
+# package runs on the server's own .NET, so there it is the server that has to be
+# patched.
+$MinRuntime = [version]"10.0.15"
 if ($selfContained) {
     Write-Host "Checking the bundled .NET runtime..." -ForegroundColor Yellow
     $runtimeConfig = Get-Content (Join-Path $stage "NetworkSentinel.runtimeconfig.json") -Raw | ConvertFrom-Json
@@ -123,7 +126,7 @@ if ($selfContained) {
             throw "No $fw version in NetworkSentinel.runtimeconfig.json - cannot tell whether the bundled runtime is patched."
         }
         $ver = [version](($entry.version -split '-')[0])
-        # A retarget to another .NET line would otherwise sail past an 8.0 floor unchecked.
+        # A retarget to another .NET line would otherwise sail past the floor unchecked.
         if ($ver.Major -ne $MinRuntime.Major) {
             throw "Bundled $fw is $ver, but `$MinRuntime ($MinRuntime) tracks the .NET $($MinRuntime.Major) line - set it to the latest .NET $($ver.Major) security release."
         }
@@ -177,7 +180,7 @@ Set-Content -Path (Join-Path $stage "INSTALL.cmd") -Value $cmdLauncher -Encoding
 
 # README for operators
 $runtimeNote = if ($FrameworkDependent) {
-    "Requires: .NET 8 Desktop Runtime (x64) on the server."
+    "Requires: .NET 10 Desktop Runtime and ASP.NET Core 10 Runtime (x64) on the server."
 } else {
     "Requires: 64-bit Windows Server / Windows 10+ only (runtime is included)."
 }

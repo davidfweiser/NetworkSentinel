@@ -9,7 +9,7 @@ namespace NetworkSentinel.Services;
 /// <summary>
 /// Sends OS desktop notifications for Critical threats so the user is warned even
 /// when the window is minimized. Raises native Windows toasts through the Windows
-/// PowerShell WinRT projection so the app keeps its plain net8.0-windows target
+/// PowerShell WinRT projection so the app keeps its plain net10.0-windows target
 /// (no Windows-SDK TFM or toast NuGet package); unsupported systems report
 /// unavailable via StatusText.
 /// </summary>
