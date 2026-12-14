@@ -228,7 +228,7 @@ public sealed class TrafficMeterService : IDisposable
         {
             try
             {
-                SampleOnce(DateTime.Now);
+                using (Watchdog.Work("traffic meter")) SampleOnce(DateTime.Now);
             }
             catch (Exception ex)
             {

@@ -167,7 +167,7 @@ public sealed class IpsecEndpointGuard : IDisposable
     {
         while (!ct.IsCancellationRequested)
         {
-            try { SampleOnce(); }
+            try { using (Watchdog.Work("IPSec endpoint guard")) SampleOnce(); }
             catch (Exception ex) { _status = $"IPSec endpoint protection error: {ex.Message}"; }
 
             try { await Task.Delay(SampleInterval, ct); }

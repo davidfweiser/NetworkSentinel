@@ -145,7 +145,7 @@ public sealed class WireGuardEndpointGuard : IDisposable
     {
         while (!ct.IsCancellationRequested)
         {
-            try { SampleOnce(); }
+            try { using (Watchdog.Work("WireGuard endpoint guard")) SampleOnce(); }
             catch (Exception ex) { _status = $"WireGuard endpoint protection error: {ex.Message}"; }
 
             try { await Task.Delay(SampleInterval, ct); }

@@ -167,6 +167,7 @@ public sealed class DnsHygieneMonitor : IDisposable
             try
             {
                 var now = DateTime.Now;
+                using (Watchdog.Work("DNS hygiene monitor"))
                 lock (_gate)
                 {
                     RefreshLocalAddresses(now);

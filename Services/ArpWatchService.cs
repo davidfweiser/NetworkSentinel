@@ -81,7 +81,7 @@ public sealed class ArpWatchService : IDisposable
         {
             try
             {
-                CheckOnce(DateTime.Now);
+                using (Watchdog.Work("ARP watch")) CheckOnce(DateTime.Now);
             }
             catch
             {

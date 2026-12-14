@@ -697,7 +697,7 @@ public sealed class NetworkMonitorService : IDisposable
         {
             try
             {
-                PollOnce();
+                using (Watchdog.Work("network monitor")) PollOnce();
             }
             catch (Exception ex)
             {

@@ -89,7 +89,7 @@ public sealed class ExfiltrationMonitor : IDisposable
         {
             try
             {
-                SampleOnce(DateTime.Now);
+                using (Watchdog.Work("exfiltration monitor")) SampleOnce(DateTime.Now);
             }
             catch (Exception ex)
             {

@@ -150,7 +150,7 @@ public sealed class WireGuardMonitor : IDisposable
         {
             try
             {
-                SampleOnce(DateTime.Now);
+                using (Watchdog.Work("WireGuard monitor")) SampleOnce(DateTime.Now);
             }
             catch (Exception ex)
             {
