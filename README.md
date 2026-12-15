@@ -12,7 +12,7 @@ Three ways to run it (same idea as the Linux build):
 
 > **iPhone and iPad: optional.** [Network Sentinel for iOS](https://github.com/davidfweiser/NetworkSentinel-iOS) is a companion app that signs in to a server running the web UI and shows and controls it from your phone. Network Sentinel does not need it to operate: everything it monitors, detects and blocks runs on the host, and each of the three modes above works on its own.
 
-> Awareness / monitoring tooling — not a full IDS/IPS replacement. Version **0.7.26**.
+> Awareness / monitoring tooling — not a full IDS/IPS replacement. Version **0.7.27**.
 
 > **Use at your own risk.** Network Sentinel changes your firewall, and with auto-block turned on it blocks addresses by itself. Try it first on a machine you can reach some other way — a local screen or your provider's or hypervisor's console — before you rely on it over Remote Desktop. It comes as is, without warranty: see the [MIT license](LICENSE).
 
@@ -45,6 +45,16 @@ The web console on a Windows server. Every address in these is from a range rese
 
 ---
 
+## What's new in 0.7.27
+
+The DNS hygiene fix from Linux.
+
+| Area | What changed |
+|------|--------------|
+| **DNS hygiene no longer freezes monitoring** | With DNS hygiene monitoring on, a DNS query leaving this machine while the allowlist was refreshing could deadlock the DNS monitor and the allowlist: each called the other while holding its own lock. Monitoring stopped with them, for good. The web console and the API stopped answering, and detection, auto-block and webhooks stopped too, while the service still showed as running. A VPN server, whose clients send a steady stream of DNS queries, hit it within days on Linux. Neither now calls the other while holding its own lock. See [DNS hygiene](#dns-hygiene). |
+
+Linux's other change in this release writes the firewall rules a reboot or a firewall reload took out back into the kernel. It has no Windows counterpart. Windows Firewall keeps rules in its own store across reboots, and this build keeps no rule list of its own to restore from: a rule deleted outside the app is taken as deleted. See [Firewall & block](#firewall--block).
+
 ## What's new in 0.7.26
 
 The auto-block fix from Linux 0.7.26, and the move to .NET 10 that Linux made in 0.7.25.
@@ -54,8 +64,6 @@ The auto-block fix from Linux 0.7.26, and the move to .NET 10 that Linux made in
 | **.NET 10** | .NET 8 reached end of support on 10 November 2026. The server package carries its own .NET, so every release after that would have shipped a Kestrel that gets no more security fixes, and Kestrel serves a console that can rewrite the firewall. The app now targets .NET 10, the current long-term-support release, supported to November 2028. The packaging script refuses to build a package on a runtime older than 10.0.15. The server package still needs nothing installed on the server. An install from source (`scripts\install.ps1`) now needs the .NET 10 Desktop and ASP.NET Core 10 runtimes. See [Requirements](#requirements). |
 | **A remote logon vouches for its own account only** | 0.7.25 kept the address of anyone who logs on remotely from being auto-blocked, but any logon vouched for every account. Someone with a logon here could guess Administrator's password from the same address and never be blocked, because each of their own logons also cleared the failure count. A logon now clears only the failures against its own account. A failed-logon burst is held back only if every account it tried has logged on from that address; any other threat from it still is, as before. Accounts are matched by name in any letter case and however they were typed, so `alice`, `CONTOSO\alice` and `alice@contoso.com` are one account. `remote-logons.json` now records the account as well, so an older file is set aside: it cannot say whose logons it vouches for. See [the gates](#prevention-engine). |
 | **The Remote Desktop client's word is no longer taken** | 0.7.25 also shielded the client address of each live Remote Desktop session. Windows takes that address from the RDP client itself, and Microsoft says not to use it to authenticate anyone, so a modified client could shield any address it named. Behind NAT it was the client's private address anyway. Instead, when logon monitoring starts, the remote logons the Security log still holds from the last 30 days are read back. Their addresses come from Windows rather than the client, so a session that began before the app did, the one an install was run from, say, still counts. |
-
-Linux 0.7.27, on a branch there and not yet released, writes the firewall rules a reboot or a firewall reload took out back into the kernel. It has no Windows counterpart. Windows Firewall keeps rules in its own store across reboots, and this build keeps no rule list of its own to restore from: a rule deleted outside the app is taken as deleted. See [Firewall & block](#firewall--block).
 
 ## What's new in 0.7.25
 
@@ -783,7 +791,7 @@ Environment variables: `NETWORKSENTINEL_TUI=1`, `NETWORKSENTINEL_WEB=1`.
 Prebuilt packages are attached to each Windows release on [GitHub Releases](https://github.com/davidfweiser/NetworkSentinel/releases), under tags named `windows-v<version>`. Tags named `linux-v<version>` (and the older plain `v<version>`) are Linux builds. Each file comes with a `.sha256`, so check the download before running it:
 
 ```powershell
-Get-FileHash .\NetworkSentinel-windows-server-x64-0.7.26.install.cmd -Algorithm SHA256
+Get-FileHash .\NetworkSentinel-windows-server-x64-0.7.27.install.cmd -Algorithm SHA256
 ```
 
 To build your own instead, do it **on a dev PC** that has the .NET 10 SDK:
@@ -809,11 +817,11 @@ Because the runtime travels inside the package, it is only as current as the bui
 
 ```powershell
 # Copy the .install.cmd to the server, then run it (UAC prompt if not elevated):
-.\NetworkSentinel-windows-server-x64-0.7.26.install.cmd
+.\NetworkSentinel-windows-server-x64-0.7.27.install.cmd
 # optional port:
-.\NetworkSentinel-windows-server-x64-0.7.26.install.cmd -Port 18765
+.\NetworkSentinel-windows-server-x64-0.7.27.install.cmd -Port 18765
 # unpack without installing:
-.\NetworkSentinel-windows-server-x64-0.7.26.install.cmd --extract-only
+.\NetworkSentinel-windows-server-x64-0.7.27.install.cmd --extract-only
 ```
 
 The one-file installer is a `.cmd`, not a `.ps1`: `cmd.exe` stops reading the script at `exit /b`, so the ZIP appended to it is never parsed. PowerShell tokenizes an entire `-File` script before running any of it, and the cost on appended binary is quadratic (16 MB ≈ 5½ minutes) before it fails to parse at all — so the shell-style "payload after exit" trick only works with a `cmd` entry point.
