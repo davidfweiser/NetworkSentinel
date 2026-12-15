@@ -115,7 +115,7 @@ if (-not (Test-Path $exe)) {
 # the app moved to .NET 10 (LTS, supported to November 2028). A framework-dependent
 # package runs on the server's own .NET, so there it is the server that has to be
 # patched.
-$MinRuntime = [version]"10.0.15"
+$MinRuntime = [version]"10.0.16"
 if ($selfContained) {
     Write-Host "Checking the bundled .NET runtime..." -ForegroundColor Yellow
     $runtimeConfig = Get-Content (Join-Path $stage "NetworkSentinel.runtimeconfig.json") -Raw | ConvertFrom-Json

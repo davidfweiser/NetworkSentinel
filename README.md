@@ -52,6 +52,7 @@ The DNS hygiene fix from Linux.
 | Area | What changed |
 |------|--------------|
 | **DNS hygiene no longer freezes monitoring** | With DNS hygiene monitoring on, a DNS query leaving this machine while the allowlist was refreshing could deadlock the DNS monitor and the allowlist: each called the other while holding its own lock. Monitoring stopped with them, for good. The web console and the API stopped answering, and detection, auto-block and webhooks stopped too, while the service still showed as running. A VPN server, whose clients send a steady stream of DNS queries, hit it within days on Linux. Neither now calls the other while holding its own lock. See [DNS hygiene](#dns-hygiene). |
+| **.NET 10.0.16 in the server package** | The server package carries its own .NET, and it now carries 10.0.16, the security release of 8 December 2026 (23 CVEs). The packaging script refuses to build on anything older. An install from source runs on the PC's own .NET, so there it is the PC that needs the update. See [Server package](#server-package-no-compile-on-the-server). |
 
 Linux's other change in this release writes the firewall rules a reboot or a firewall reload took out back into the kernel. It has no Windows counterpart. Windows Firewall keeps rules in its own store across reboots, and this build keeps no rule list of its own to restore from: a rule deleted outside the app is taken as deleted. See [Firewall & block](#firewall--block).
 
@@ -811,7 +812,7 @@ dist\*.sha256
 
 Self-contained by default — the server does **not** need the .NET SDK or a compiler (runtime is inside the package).
 
-Because the runtime travels inside the package, it is only as current as the build machine's SDK. The script reads the runtime it just published and **stops before building anything** if it is older than the latest .NET 10 security release (`$MinRuntime` in the script, 10.0.15 as of 0.7.26): update the SDK on the build machine (`dotnet --list-sdks`) and package again. Raise `$MinRuntime` with each .NET 10 security release.
+Because the runtime travels inside the package, it is only as current as the build machine's SDK. The script reads the runtime it just published and **stops before building anything** if it is older than the latest .NET 10 security release (`$MinRuntime` in the script, 10.0.16 as of 0.7.28): update the SDK on the build machine (`dotnet --list-sdks`) and package again. Raise `$MinRuntime` with each .NET 10 security release.
 
 **On the Windows server — one-file installer (recommended):**
 
