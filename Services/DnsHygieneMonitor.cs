@@ -95,7 +95,7 @@ public sealed class DnsHygieneMonitor : IDisposable
     /// <summary>
     /// Tells the monitor whether an address belongs to a VPN client, so a forwarded query
     /// can be reported as a client leak rather than as this host's own traffic. Wired to
-    /// the WireGuard peer list.
+    /// the WireGuard peer list. Called without this monitor's lock held.
     /// </summary>
     public Func<string, bool>? IsVpnClientAddress { get; set; }
 
@@ -107,6 +107,9 @@ public sealed class DnsHygieneMonitor : IDisposable
     /// This only ever suppresses the <c>unapproved resolver</c> alert; the flow still falls
     /// through to the plaintext-egress and fallback checks, because an allowlisted address
     /// is a statement about who you trust, not about whether the query was encrypted.
+    ///
+    /// Called without this monitor's lock held: the allowlist takes its own lock to answer,
+    /// and it calls <see cref="ObserveAllowlistResolution"/> after each refresh.
     /// </summary>
     public AllowlistLookup? IsAddressAllowlisted { get; set; }
 
@@ -193,6 +196,7 @@ public sealed class DnsHygieneMonitor : IDisposable
         if (port is not (DnsPort or DotPort or HttpsPort))
             return;
 
+        HashSet<string> approvedResolvers;
         lock (_gate)
         {
             if (_cts == null) return;
@@ -220,8 +224,26 @@ public sealed class DnsHygieneMonitor : IDisposable
             Interlocked.Increment(ref _plaintextFlows);
             _lastPlaintext = now;
 
-            var fromVpnClient = IsVpnClientAddress?.Invoke(flow.SourceAddress) == true;
-            var approved = IsApprovedDestination(flow.DestinationAddress, out var trustedBy);
+            // The setter swaps in a new set rather than editing this one, so the
+            // reference can be read after the lock is let go.
+            approvedResolvers = _approved;
+        }
+
+        // Asked with the lock let go. Both hooks reach into other services that have locks
+        // of their own, and the allowlist reports each refresh to this monitor
+        // (ObserveAllowlistResolution) while it holds its lock. Asking the allowlist from
+        // inside this lock took the same two locks in the opposite order: a DNS query that
+        // left the box during a refresh deadlocked both, the poll loop then stuck waiting
+        // on DrainPending, and the console stopped answering while the service still read
+        // as running. A VPN server, whose tunnel clients send a steady stream of such
+        // queries, hit it within days.
+        var fromVpnClient = IsVpnClientAddress?.Invoke(flow.SourceAddress) == true;
+        var approved = IsApprovedDestination(approvedResolvers, flow.DestinationAddress, out var trustedBy);
+
+        lock (_gate)
+        {
+            // Stopped while the hooks ran.
+            if (_cts == null) return;
 
             if (fromVpnClient)
             {
@@ -232,7 +254,7 @@ public sealed class DnsHygieneMonitor : IDisposable
             // The approved list being empty means "not configured", not "nothing is approved" —
             // arming the check off the allowlist instead would flag every host that ever ran a
             // query, since the allowlist is populated out of the box.
-            if (!approved && _approved.Count > 0)
+            if (!approved && approvedResolvers.Count > 0)
             {
                 AddUnapprovedResolver(flow, now);
                 return;
@@ -318,11 +340,12 @@ public sealed class DnsHygieneMonitor : IDisposable
     /// <summary>
     /// Whether a destination is one this host is meant to resolve through: either typed into
     /// <see cref="ApprovedResolvers"/>, or already trusted by the allowlist. Checks the typed
-    /// list first because it is a plain hash lookup and this runs per flow.
+    /// list first because it is a plain hash lookup and this runs per flow. Called without
+    /// the lock held, so it takes the typed list as a snapshot.
     /// </summary>
-    private bool IsApprovedDestination(string address, out string trustedBy)
+    private bool IsApprovedDestination(HashSet<string> approved, string address, out string trustedBy)
     {
-        if (_approved.Contains(address))
+        if (approved.Contains(address))
         {
             trustedBy = "";
             return true;
