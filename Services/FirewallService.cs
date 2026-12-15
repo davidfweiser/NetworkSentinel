@@ -1224,6 +1224,9 @@ public sealed class FirewallService
         if (IsRoot)
             return FirewallOperationResult.Ok("Already running as root.");
 
+        // Whatever the answer, it may be new: let the next tick retry a restore that was
+        // waiting on elevation instead of sitting out its back-off.
+        _ticksUntilRestoreCheck = 0;
         InvalidateElevationProbe();
         if (HasDirectKernelAccess())
             return FirewallOperationResult.Ok(
@@ -2360,208 +2363,603 @@ public sealed class FirewallService
     private Timer? _expiryTimer;
 
     /// <summary>
-    /// Starts the background sweep that removes expired block rules. Deleting
-    /// an nft/iptables rule needs root, and pkexec raises a password dialog per
-    /// call, so the sweep only acts when it can elevate silently (running as
-    /// root, or sudo credentials are cached/passwordless). Otherwise the rule
-    /// stays in the kernel but is already treated as lifted everywhere the UI
-    /// looks — never a surprise password dialog from a timer.
+    /// Says why an entry must not be written back into the kernel, or null to restore
+    /// it. Set by <see cref="SentinelCore"/> to the auto-block gates that can change
+    /// while a rule is gone — allowlist, resolver, VPN endpoint, SSH operator — so a
+    /// reboot cannot lock out the person who has since started administering the box
+    /// from an address auto-block once caught.
+    /// </summary>
+    public Func<FirewallRuleInfo, string?>? RestoreGuard { get; set; }
+
+    /// <summary>What the last restore pass did, for status lines. Empty until one acts.</summary>
+    public string LastRestoreSummary { get; private set; } = "";
+
+    /// <summary>
+    /// How long after start the first restore pass waits: long enough for the allowlist,
+    /// the VPN-endpoint memory and the SSH-login memory that <see cref="RestoreGuard"/>
+    /// consults to have loaded, short enough that a rebooted host is not open for long.
+    /// </summary>
+    private static readonly TimeSpan FirstRestoreDelay = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Minutes between restore passes once one has read the kernel, when reading it costs
+    /// nothing but a subprocess: running as root, or holding CAP_NET_ADMIN.
+    /// </summary>
+    private const int RestoreCheckEveryTicks = 5;
+
+    /// <summary>
+    /// The same through sudo, or while elevation is not available at all. Every sudo run
+    /// leaves a line in the auth log — a refused probe included — and this application
+    /// reads that log, so it is not asked every few minutes.
+    /// </summary>
+    private const int RestoreCheckViaSudoTicks = 30;
+
+    private bool _restoreWaitsOnElevation;
+
+    /// <summary>
+    /// Passes a rule may fail to go back in before its ledger entry is dropped. A rule
+    /// the kernel took once and refuses now (ip6tables uninstalled, say) will refuse
+    /// every time, and an entry that can never be in force must not claim to be.
+    /// </summary>
+    internal const int RestoreAttemptsBeforeDrop = 3;
+
+    private int _ticksUntilRestoreCheck;
+    private string _lastLoggedRestore = "";
+    private readonly Dictionary<string, int> _restoreFailures = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Starts the background timer that keeps the kernel in step with the ledger:
+    /// it writes back rules a reboot or a firewall reload took out (see
+    /// <see cref="ReconcileLedgerWithKernel"/>), and removes expired block rules.
+    /// Deleting or writing an nft/iptables rule needs root, and pkexec raises a
+    /// password dialog per call, so both only act when elevation is silent (root,
+    /// CAP_NET_ADMIN, or passwordless/cached sudo) — never a surprise password
+    /// dialog from a timer.
     /// </summary>
     public void StartExpirySweep()
     {
-        if (_expiryTimer == null)
+        _expiryTimer ??= new Timer(_ => OnFirewallTick(), null, FirstRestoreDelay, TimeSpan.FromMinutes(1));
+    }
+
+    private void OnFirewallTick()
+    {
+        // A Timer fires on the thread pool whether or not the last tick has finished, and
+        // a tick can outlast the minute (each removal is a list plus a delete, under a
+        // 30 s process timeout). Two at once raced on the same rules.
+        if (Interlocked.Exchange(ref _sweeping, 1) == 1) return;
+        try
         {
-            // One-time startup pass, off the caller's thread: the ledger survives a
-            // reboot but kernel rules don't, so reconcile before the first sweep.
-            _ = Task.Run(() => ReconcileLedgerWithKernel());
+            if (--_ticksUntilRestoreCheck <= 0)
+            {
+                var r = ReconcileLedgerWithKernel();
+                var direct = IsRootProcess() || HasDirectKernelAccess();
+                // Until a pass has read the kernel and put everything back, try every minute —
+                // unless the pass could not elevate, which another minute will not change.
+                _ticksUntilRestoreCheck = _restoreWaitsOnElevation || (r.Success && !direct)
+                    ? RestoreCheckViaSudoTicks
+                    : r.Success ? RestoreCheckEveryTicks : 1;
+                if (r.Message.Length > 0 && r.Message != _lastLoggedRestore)
+                {
+                    _lastLoggedRestore = r.Message;
+                    LastRestoreSummary = r.Message;
+                    // journald keeps a service's stderr, which is where an operator looks
+                    // after a reboot to see what came back.
+                    try { Console.Error.WriteLine($"Firewall restore: {r.Message}"); } catch { }
+                }
+            }
+
+            SweepExpired();
         }
-        _expiryTimer ??= new Timer(_ => TrySweepExpired(), null,
-            TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        catch
+        {
+            // best-effort; it simply runs again next minute
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _sweeping, 0);
+        }
     }
 
     /// <summary>
-    /// Drops ledger entries whose kernel rule no longer exists. nft/iptables rules
-    /// do not survive a reboot while firewall-rules.json does, so after a restart
-    /// the app reported addresses as blocked — and the auto-block "already blocked"
-    /// gate skipped re-blocking a still-active attacker — with no rule in the
-    /// kernel. The same divergence appears when an admin flushes the firewall
-    /// externally. Listing the live rules needs elevation, so this only acts when
-    /// that can happen silently (root, or cached/passwordless sudo) — never a
-    /// prompt from startup. When it can't, the ledger is left alone and the next
-    /// process start retries.
+    /// Puts back every ledger rule the kernel no longer holds.
     ///
-    /// Every backend an entry could live in is consulted, not just the currently
-    /// active one: installing nftables flips <see cref="BackendIsNft"/> between runs,
-    /// and a missing nft table says nothing about rules iptables wrote. An entry is
-    /// only dropped once the backend that owns it has actually been listed — a
-    /// backend we could not read leaves its entries alone rather than blackholing
-    /// live kernel rules the UI would then have no way to show or remove.
+    /// nft/iptables rules live only in the kernel, so a reboot empties them while
+    /// firewall-rules.json survives. So does anything that reloads the host firewall
+    /// while the app runs — <c>systemctl restart nftables</c> (its config opens with
+    /// <c>flush ruleset</c>), a package upgrade that does that for you, a Docker or
+    /// netfilter-persistent reload. This used to drop the ledger entries the kernel had
+    /// lost, which kept the UI honest but meant every block was gone after each
+    /// restart and had to be put back by hand. Now they are written back, all in one
+    /// privileged batch, with their original expiry.
+    ///
+    /// An entry is dropped instead only when it cannot be in force: its expiry has
+    /// passed, <see cref="RestoreGuard"/> refuses it, this host has no tool to write
+    /// it, or the kernel rejected it <see cref="RestoreAttemptsBeforeDrop"/> times. A
+    /// failure to elevate, or to read the kernel, drops nothing — it is retried next
+    /// minute.
+    ///
+    /// UFW-owned rules are left to UFW, which reloads its own on boot.
     /// </summary>
     public FirewallOperationResult ReconcileLedgerWithKernel()
     {
         try
         {
-            var ledger = LoadLedger();
+            _restoreWaitsOnElevation = false;
+            var ledger = LoadLedger().Where(r => !IsUfwOwned(r)).ToList();
             if (ledger.Count == 0)
-                return FirewallOperationResult.Ok("Ledger empty — nothing to reconcile.");
+                return FirewallOperationResult.Ok("");
 
             if (!CanElevateSilently())
-                return FirewallOperationResult.Fail("Cannot list kernel rules without prompting — reconciliation skipped.");
-
-            // Entries written before Backend was recorded could be from either, so they
-            // pin both — and are only judged once both have been read.
-            var needBoth = ledger.Any(r => string.IsNullOrEmpty(r.Backend));
-            var wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var r in ledger.Where(r => !string.IsNullOrEmpty(r.Backend)))
-                wanted.Add(r.Backend);
-            if (needBoth || wanted.Count == 0)
             {
-                wanted.Add(NftBackend);
-                wanted.Add(IptablesBackend);
+                _restoreWaitsOnElevation = true;
+                return FirewallOperationResult.Fail(
+                    "Cannot read the kernel's rules without a password prompt — restore deferred.");
             }
 
-            var dump = new StringBuilder();
-            var consulted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var tools = CurrentTools();
 
             _silentElevationOnly = true;
             try
             {
-                if (wanted.Contains(NftBackend))
+                if (!TryListKernelRules(ledger, out var dump, out var consulted))
+                    return FirewallOperationResult.Fail("Could not list kernel rules — restore deferred.");
+
+                var plan = PlanRestore(ledger, dump, consulted, tools, RestoreGuard);
+                var drop = plan.Drop.ToDictionary(d => d.Name, d => d.Why, StringComparer.OrdinalIgnoreCase);
+                var restored = new List<string>();
+                var retrying = new List<string>();
+
+                if (plan.Restore.Count > 0)
                 {
-                    if (!CommandExists("nft"))
+                    var ran = RunRestoreBatch(plan.Restore, tools);
+                    if (!ran.Success)
+                        return FirewallOperationResult.Fail(
+                            $"{plan.Restore.Count} rule(s) are missing from the kernel and could not be written back: " +
+                            $"{ran.Message.Trim()} Will retry.");
+
+                    if (!TryListKernelRules(ledger, out var after, out _))
+                        return FirewallOperationResult.Fail(
+                            "Wrote missing rules back but could not read the result — will check again.");
+
+                    foreach (var rule in plan.Restore)
                     {
-                        // No nft binary means no nft rules — reading it is vacuously done.
-                        consulted.Add(NftBackend);
-                    }
-                    else
-                    {
-                        var list = RunPrivileged("nft", $"list table {NftTable}");
-                        if (list.Success)
+                        if (KernelHasRule(after, rule.Name))
                         {
-                            dump.Append(list.Message).Append('\n');
-                            consulted.Add(NftBackend);
+                            restored.Add(rule.Name);
+                            _restoreFailures.Remove(rule.Name);
+                            continue;
                         }
-                        else if (LooksLikeMissingTable(list.Message))
+
+                        var failures = _restoreFailures.TryGetValue(rule.Name, out var n) ? n + 1 : 1;
+                        if (failures >= RestoreAttemptsBeforeDrop)
                         {
-                            // Managed table gone entirely — the post-reboot case. Its
-                            // entries are stale; entries iptables owns are not.
-                            consulted.Add(NftBackend);
+                            _restoreFailures.Remove(rule.Name);
+                            drop[rule.Name] = $"the kernel refused it {failures} times";
+                        }
+                        else
+                        {
+                            _restoreFailures[rule.Name] = failures;
+                            retrying.Add(rule.Name);
                         }
                     }
                 }
 
-                if (wanted.Contains(IptablesBackend))
+                // Re-read under the lock and drop only the names judged dead: the listing
+                // above costs several privileged subprocess calls, and a block written in
+                // that window must not be erased by writing back a pre-fetch snapshot.
+                HashSet<string> stillListed;
+                lock (_ledgerGate)
                 {
-                    var ok = true;
-                    if (!CommandExists("iptables"))
+                    var current = LoadLedger();
+                    if (drop.Count > 0)
                     {
-                        // Same reasoning as nft above.
+                        current.RemoveAll(r => drop.ContainsKey(r.Name));
+                        SaveLedger(current);
                     }
-                    else
-                    {
-                        var input = RunPrivileged("iptables", "-L INPUT -n");
-                        var output = RunPrivileged("iptables", "-L OUTPUT -n");
-                        ok = input.Success && output.Success;
-                        if (ok)
-                            dump.Append(input.Message).Append('\n').Append(output.Message).Append('\n');
-                    }
-
-                    // v6 blocks live in a separate table; miss it and every IPv6 entry
-                    // reads as stale.
-                    var wantsV6 = ledger.Any(r => IptablesToolFor(r.Name) == "ip6tables");
-                    if (ok && wantsV6 && CommandExists("ip6tables"))
-                    {
-                        var input6 = RunPrivileged("ip6tables", "-L INPUT -n");
-                        var output6 = RunPrivileged("ip6tables", "-L OUTPUT -n");
-                        ok = input6.Success && output6.Success;
-                        if (ok)
-                            dump.Append(input6.Message).Append('\n').Append(output6.Message).Append('\n');
-                    }
-
-                    if (ok)
-                        consulted.Add(IptablesBackend);
+                    stillListed = current.Select(r => r.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 }
+
+                // A rule the operator removed while the batch ran is back in the kernel
+                // with no ledger entry to show or remove it by. Take it straight out again.
+                foreach (var name in restored.Where(n => !stillListed.Contains(n)).ToList())
+                {
+                    RemoveRuleByName(name);
+                    restored.Remove(name);
+                }
+
+                return SummarizeRestore(restored, drop, retrying);
             }
             finally
             {
                 _silentElevationOnly = false;
             }
-
-            if (consulted.Count == 0)
-                return FirewallOperationResult.Fail("Could not list kernel rules — reconciliation skipped.");
-
-            var text = dump.ToString();
-
-            // Rule names carry an -In/-Out suffix, so no managed name is a prefix of
-            // another and a plain containment test against the dump is exact enough.
-            bool IsStale(FirewallRuleInfo r)
-            {
-                var owner = string.IsNullOrEmpty(r.Backend) ? null : r.Backend;
-                var judged = owner == null
-                    ? consulted.Contains(NftBackend) && consulted.Contains(IptablesBackend)
-                    : consulted.Contains(owner);
-                return judged && !text.Contains(r.Name, StringComparison.Ordinal);
-            }
-
-            var stale = ledger.Where(IsStale).Select(r => r.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (stale.Count == 0)
-                return FirewallOperationResult.Ok("Ledger matches kernel rules.");
-
-            // Re-read under the lock and drop only the names judged stale: the listing
-            // above costs several privileged subprocess calls, and a block written in
-            // that window must not be erased by writing back a pre-fetch snapshot.
-            lock (_ledgerGate)
-            {
-                var current = LoadLedger();
-                current.RemoveAll(r => stale.Contains(r.Name));
-                SaveLedger(current);
-            }
-
-            return FirewallOperationResult.Ok(
-                $"Dropped {stale.Count} ledger entr{(stale.Count == 1 ? "y" : "ies")} with no matching kernel rule.");
         }
         catch (Exception ex)
         {
-            return FirewallOperationResult.Fail($"Reconcile failed: {ex.Message}");
+            return FirewallOperationResult.Fail($"Restore failed: {ex.Message}");
         }
     }
 
-    private static bool LooksLikeMissingTable(string message)
-        => message.Contains("No such file or directory", StringComparison.OrdinalIgnoreCase)
-           || message.Contains("does not exist", StringComparison.OrdinalIgnoreCase);
+    private static FirewallOperationResult SummarizeRestore(
+        IReadOnlyCollection<string> restored, IReadOnlyDictionary<string, string> dropped, IReadOnlyCollection<string> retrying)
+    {
+        var parts = new List<string>();
+        if (restored.Count > 0)
+            parts.Add($"Restored {restored.Count} rule(s) the kernel had lost.");
+        if (dropped.Count > 0)
+            parts.Add($"Forgot {dropped.Count} that should not come back: " +
+                      string.Join("; ", dropped.Take(8).Select(d => $"{d.Key} ({d.Value})")) +
+                      (dropped.Count > 8 ? "…" : "") + ".");
+        if (retrying.Count > 0)
+            parts.Add($"{retrying.Count} did not go back in and will be retried: " +
+                      string.Join(", ", retrying.Take(8)) + (retrying.Count > 8 ? "…" : "") + ".");
+
+        var message = string.Join(" ", parts);
+        return retrying.Count > 0 ? FirewallOperationResult.Fail(message) : FirewallOperationResult.Ok(message);
+    }
+
+    private static bool IsUfwOwned(FirewallRuleInfo rule)
+        => string.Equals(rule.Backend, UfwBackend, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Resolved paths of the firewall tools this host has; null where one is missing.</summary>
+    internal sealed record FirewallTools(string? Nft, string? Iptables, string? Ip6tables);
+
+    private static FirewallTools CurrentTools() => new(
+        CommandExists("nft") ? ResolveExecutable("nft") ?? "nft" : null,
+        CommandExists("iptables") ? ResolveExecutable("iptables") ?? "iptables" : null,
+        CommandExists("ip6tables") ? ResolveExecutable("ip6tables") ?? "ip6tables" : null);
+
+    /// <summary>What a restore pass will do: rules to write back, and entries to forget with why.</summary>
+    internal sealed record RestorePlan(List<FirewallRuleInfo> Restore, List<(string Name, string Why)> Drop);
+
+    /// <summary>
+    /// Sorts ledger entries into present, to restore, and to drop. Pure, so the rules
+    /// for what comes back after a reboot can be tested without a kernel.
+    ///
+    /// An entry is judged only once the backend that owns it has actually been read: a
+    /// backend we could not list leaves its entries alone rather than re-adding rules
+    /// that are already there. Entries written before the backend was recorded could be
+    /// in either, so they wait for both.
+    /// </summary>
+    internal static RestorePlan PlanRestore(
+        IEnumerable<FirewallRuleInfo> ledger, string dump, IReadOnlySet<string> consulted,
+        FirewallTools tools, Func<FirewallRuleInfo, string?>? guard)
+    {
+        var plan = new RestorePlan(new List<FirewallRuleInfo>(), new List<(string, string)>());
+        foreach (var rule in ledger)
+        {
+            if (IsUfwOwned(rule)) continue;
+
+            var judged = string.IsNullOrEmpty(rule.Backend)
+                ? consulted.Contains(NftBackend) && consulted.Contains(IptablesBackend)
+                : consulted.Contains(rule.Backend);
+            if (!judged || KernelHasRule(dump, rule.Name)) continue;
+
+            if (rule.IsExpired)
+            {
+                plan.Drop.Add((rule.Name, "its expiry has passed"));
+                continue;
+            }
+
+            if (guard?.Invoke(rule) is { Length: > 0 } why)
+            {
+                plan.Drop.Add((rule.Name, why));
+                continue;
+            }
+
+            if (BuildRestoreCommands(rule, tools).Count == 0)
+            {
+                plan.Drop.Add((rule.Name, "this host has no firewall tool that can write it"));
+                continue;
+            }
+
+            plan.Restore.Add(rule);
+        }
+        return plan;
+    }
+
+    /// <summary>
+    /// Whether a kernel listing holds the rule with exactly this comment: nft prints it
+    /// in double quotes, iptables between <c>/* */</c>. Matched whole, because custom
+    /// rule names nest — "NetworkSentinel-Rule-SSH" is a prefix of "…-SSH-2", and a
+    /// substring test read the first as present whenever the second was.
+    /// </summary>
+    internal static bool KernelHasRule(string dump, string name)
+        => dump.Contains($"\"{name}\"", StringComparison.Ordinal)
+           || dump.Contains($"/* {name} */", StringComparison.Ordinal);
+
+    /// <summary>The backend a restored rule goes to: its own, or today's default for a legacy entry.</summary>
+    private static string RestoreBackendFor(FirewallRuleInfo rule, FirewallTools tools)
+        => !string.IsNullOrEmpty(rule.Backend)
+            ? rule.Backend
+            : tools.Nft != null ? NftBackend : IptablesBackend;
+
+    /// <summary>
+    /// The commands, as argv, that write one ledger entry back into the kernel exactly
+    /// as it was first written — same table, same chain position (app blocks inserted
+    /// at the head, config rules appended; see <see cref="PrecedenceNote"/>), same
+    /// comment. Empty when this host cannot write it.
+    /// </summary>
+    internal static List<string[]> BuildRestoreCommands(FirewallRuleInfo rule, FirewallTools tools)
+    {
+        var commands = new List<string[]>();
+        var backend = RestoreBackendFor(rule, tools);
+        var inbound = rule.IsInbound;
+        var t = NftTable.Split(' ');
+        var nftComment = $"\"{Escape(rule.Name)}\"";
+        var isProbe = string.Equals(rule.Name, ProbeLogRuleName, StringComparison.OrdinalIgnoreCase);
+
+        if (backend == NftBackend)
+        {
+            if (tools.Nft is not { } nft) return commands;
+            var chain = inbound ? "input" : "output";
+
+            if (isProbe)
+            {
+                commands.Add([nft, "add", "rule", .. t, "input", "tcp", "flags", "&", "(syn|ack)", "==", "syn",
+                    "ct", "state", "new", "limit", "rate", "50/second",
+                    "log", "prefix", $"\"{ProbeLogPrefix}\"", "comment", $"\"{ProbeLogRuleName}\""]);
+                return commands;
+            }
+
+            switch (rule.Kind)
+            {
+                case FirewallRuleKind.IpBlock:
+                {
+                    if (!TryNormalizeIp(rule.RemoteAddresses, out var ip, out _)) return commands;
+                    var family = IsV6(ip) ? "ip6" : "ip";
+                    commands.Add([nft, NftAddVerb(rule.Kind), "rule", .. t, chain,
+                        family, inbound ? "saddr" : "daddr", ip, "counter", "drop", "comment", nftComment]);
+                    break;
+                }
+                case FirewallRuleKind.PortBlock:
+                {
+                    if (!TryPortBlock(rule, out var port, out var proto)) return commands;
+                    commands.Add([nft, NftAddVerb(rule.Kind), "rule", .. t, chain,
+                        proto, inbound ? "dport" : "sport", port, "counter", "drop", "comment", nftComment]);
+                    break;
+                }
+                case FirewallRuleKind.Custom:
+                {
+                    var verdict = rule.IsBlock ? "drop" : "accept";
+                    foreach (var fragment in FirewallRuleSpecs.BuildNftMatches(rule))
+                    {
+                        var argv = new List<string> { nft, NftAddVerb(rule.Kind), "rule" };
+                        argv.AddRange(t);
+                        argv.Add(chain);
+                        if (fragment.Match.Length > 0) argv.Add(fragment.Match);
+                        argv.AddRange(new[] { "counter", verdict, "comment", nftComment });
+                        commands.Add(argv.ToArray());
+                    }
+                    break;
+                }
+            }
+            return commands;
+        }
+
+        if (backend != IptablesBackend) return commands;
+        var table = inbound ? "INPUT" : "OUTPUT";
+
+        if (isProbe)
+        {
+            if (tools.Iptables is { } ipt)
+                commands.Add([ipt, "-A", "INPUT", .. ProbeLogIptablesSpec]);
+            return commands;
+        }
+
+        string? ToolFor(bool v6) => v6 ? tools.Ip6tables : tools.Iptables;
+        string[] Position(string tool) => rule.Kind == FirewallRuleKind.Custom
+            ? [tool, "-A", table]
+            : [tool, "-I", table, "1"];
+        string[] Comment() => ["-m", "comment", "--comment", rule.Name];
+
+        switch (rule.Kind)
+        {
+            case FirewallRuleKind.IpBlock:
+            {
+                if (!TryNormalizeIp(rule.RemoteAddresses, out var ip, out _)) return commands;
+                if (ToolFor(IsV6(ip)) is not { } tool) return commands;
+                commands.Add([.. Position(tool), inbound ? "-s" : "-d", ip, "-j", "DROP", .. Comment()]);
+                break;
+            }
+            case FirewallRuleKind.PortBlock:
+            {
+                if (!TryPortBlock(rule, out var port, out var proto)) return commands;
+                if (tools.Iptables is not { } tool) return commands;
+                commands.Add([.. Position(tool), "-p", proto, inbound ? "--dport" : "--sport", port,
+                    "-j", "DROP", .. Comment()]);
+                break;
+            }
+            case FirewallRuleKind.Custom:
+            {
+                var verdict = rule.IsBlock ? "DROP" : "ACCEPT";
+                foreach (var fragment in FirewallRuleSpecs.BuildIptablesMatches(rule))
+                {
+                    if (ToolFor(fragment.IsV6) is not { } tool)
+                    {
+                        // Half a rule is worse than none: a v4 allow without its v6 twin.
+                        commands.Clear();
+                        return commands;
+                    }
+                    var body = fragment.Match.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    commands.Add([.. Position(tool), .. body, "-j", verdict, .. Comment()]);
+                }
+                break;
+            }
+        }
+        return commands;
+    }
+
+    private static bool IsV6(string ip)
+        => IPAddress.TryParse(ip, out var a) && a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+
+    private static bool TryPortBlock(FirewallRuleInfo rule, out string port, out string proto)
+    {
+        port = rule.LocalPorts.Trim();
+        proto = rule.Protocol.Trim().ToLowerInvariant();
+        return int.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out var p)
+               && p is > 0 and <= 65535
+               && proto is "tcp" or "udp";
+    }
+
+    /// <summary>
+    /// Writes every rule in <paramref name="rules"/> under one elevation. Each rule is
+    /// attempted on its own — one the kernel refuses must not stop the rest coming back
+    /// — and the caller learns which went in by reading the kernel afterwards, which
+    /// is the same answer whichever form the batch ran in. Success here means only that
+    /// the batch ran; a refused elevation fails it and nothing is judged.
+    /// </summary>
+    private static FirewallOperationResult RunRestoreBatch(IReadOnlyList<FirewallRuleInfo> rules, FirewallTools tools)
+    {
+        var setup = new List<string[]>();
+        if (tools.Nft is { } nft && rules.Any(r => RestoreBackendFor(r, tools) == NftBackend))
+        {
+            // After a reboot the table itself is gone. "add" is a no-op on one that exists.
+            var t = NftTable.Split(' ');
+            setup.Add([nft, "add", "table", .. t]);
+            setup.Add([nft, "add", "chain", .. t, "input", "{ type filter hook input priority 0; policy accept; }"]);
+            setup.Add([nft, "add", "chain", .. t, "output", "{ type filter hook output priority 0; policy accept; }"]);
+        }
+
+        var groups = rules.Select(r => BuildRestoreCommands(r, tools)).Where(g => g.Count > 0).ToList();
+        if (groups.Count == 0)
+            return FirewallOperationResult.Ok("");
+
+        static string Line(string[] argv) => string.Join(" ", argv.Select(Sh));
+
+        var script = new StringBuilder("set -u\n");
+        foreach (var argv in setup)
+            script.Append(Line(argv)).Append(" 2>/dev/null || true\n");
+        foreach (var group in groups)
+            script.Append(string.Join(" && ", group.Select(Line))).Append(" || true\n");
+        script.Append("true\n");
+
+        return RunPrivilegedBatch(script.ToString(), step =>
+        {
+            foreach (var argv in setup)
+                step(argv);
+            foreach (var group in groups)
+                foreach (var argv in group)
+                    if (!step(argv).Success) break;
+            return FirewallOperationResult.Ok("");
+        });
+    }
+
+    /// <summary>
+    /// Reads every backend a ledger entry could live in into one text dump, and says
+    /// which backends were actually read. Installing nftables flips
+    /// <see cref="BackendIsNft"/> between runs, and a missing nft table says nothing
+    /// about rules iptables wrote, so each owner is listed on its own. Call with
+    /// <see cref="_silentElevationOnly"/> set.
+    /// </summary>
+    private bool TryListKernelRules(IReadOnlyCollection<FirewallRuleInfo> ledger, out string dump, out HashSet<string> consulted)
+    {
+        var needBoth = ledger.Any(r => string.IsNullOrEmpty(r.Backend));
+        var wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in ledger.Where(r => !string.IsNullOrEmpty(r.Backend)))
+            wanted.Add(r.Backend);
+        if (needBoth || wanted.Count == 0)
+        {
+            wanted.Add(NftBackend);
+            wanted.Add(IptablesBackend);
+        }
+
+        var text = new StringBuilder();
+        consulted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (wanted.Contains(NftBackend))
+        {
+            if (!CommandExists("nft"))
+            {
+                // No nft binary means no nft rules — reading it is vacuously done.
+                consulted.Add(NftBackend);
+            }
+            else
+            {
+                var list = RunPrivileged("nft", $"list table {NftTable}");
+                if (list.Success)
+                {
+                    text.Append(list.Message).Append('\n');
+                    consulted.Add(NftBackend);
+                }
+                else if (LooksLikeMissingTable(list.Message))
+                {
+                    // Managed table gone entirely — the post-reboot case.
+                    consulted.Add(NftBackend);
+                }
+            }
+        }
+
+        if (wanted.Contains(IptablesBackend))
+        {
+            var ok = true;
+            if (CommandExists("iptables"))
+            {
+                var input = RunPrivileged("iptables", "-L INPUT -n");
+                var output = RunPrivileged("iptables", "-L OUTPUT -n");
+                ok = input.Success && output.Success;
+                if (ok)
+                    text.Append(input.Message).Append('\n').Append(output.Message).Append('\n');
+            }
+
+            // v6 rules live in a separate table; miss it and every IPv6 entry reads as
+            // missing and is written a second time.
+            var wantsV6 = ledger.Any(r => IptablesToolFor(r.Name) == "ip6tables" ||
+                                          (r.Kind == FirewallRuleKind.Custom &&
+                                           FirewallRuleSpecs.BuildIptablesMatches(r).Any(m => m.IsV6)));
+            if (ok && wantsV6 && CommandExists("ip6tables"))
+            {
+                var input6 = RunPrivileged("ip6tables", "-L INPUT -n");
+                var output6 = RunPrivileged("ip6tables", "-L OUTPUT -n");
+                ok = input6.Success && output6.Success;
+                if (ok)
+                    text.Append(input6.Message).Append('\n').Append(output6.Message).Append('\n');
+            }
+
+            if (ok)
+                consulted.Add(IptablesBackend);
+        }
+
+        dump = text.ToString();
+        return consulted.Count > 0;
+    }
+
+    /// <summary>
+    /// Whether a failed <c>nft list table</c> means the table does not exist. nft says
+    /// "No such file or directory" for that — and so could a refused or broken run, so
+    /// sudo's refusals and permission errors are ruled out first: reading those as
+    /// "the table is gone" judged every nft rule missing when none had been read.
+    /// </summary>
+    internal static bool LooksLikeMissingTable(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message) || LooksLikeSudoRefusal(message))
+            return false;
+        if (message.Contains("Operation not permitted", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("Permission denied", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("command not found", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("No silent elevation", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return message.Contains("No such file or directory", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("does not exist", StringComparison.OrdinalIgnoreCase);
+    }
 
     private int _sweeping;
 
-    private void TrySweepExpired()
+    private void SweepExpired()
     {
-        // A Timer fires on the thread pool whether or not the last tick has finished, and
-        // a sweep can outlast the minute (each removal is a list plus a delete, under a
-        // 30 s process timeout). Two at once raced on the same rules.
-        if (Interlocked.Exchange(ref _sweeping, 1) == 1) return;
+        var expired = LoadLedger().Where(r => r.IsExpired).ToList();
+        if (expired.Count == 0) return;
+        if (!CanElevateSilently()) return;
+
+        _silentElevationOnly = true;
         try
         {
-            var expired = LoadLedger().Where(r => r.IsExpired).ToList();
-            if (expired.Count == 0) return;
-            if (!CanElevateSilently()) return;
-
-            _silentElevationOnly = true;
-            try
-            {
-                foreach (var rule in expired)
-                    RemoveRuleByName(rule.Name);
-            }
-            finally
-            {
-                _silentElevationOnly = false;
-            }
-        }
-        catch
-        {
-            // sweep is best-effort; it simply retries next minute
+            foreach (var rule in expired)
+                RemoveRuleByName(rule.Name);
         }
         finally
         {
-            Interlocked.Exchange(ref _sweeping, 0);
+            _silentElevationOnly = false;
         }
     }
 
