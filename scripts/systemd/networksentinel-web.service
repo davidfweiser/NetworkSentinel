@@ -16,6 +16,15 @@ RestartSec=5
 TimeoutStopSec=20
 PrivateTmp=true
 
+# Restart the console when it stops answering, not only when it exits. The service pings
+# systemd while its monitor keeps finishing poll cycles and its thread pool keeps running
+# timers. If no ping arrives for WatchdogSec, systemd kills it and Restart=on-failure starts
+# it again; without this, a hang leaves the unit "active (running)" and answering nothing.
+# NotifyAccess=main is enough because the launcher execs the app, so the app is the main
+# process. Delete both lines to turn the watchdog off.
+WatchdogSec=60
+NotifyAccess=main
+
 # .NET sizes its youngest-generation heap budget from the CPU's L3 cache, and a VPS
 # guest often sees a server-class cache of hundreds of MB. There the console's
 # resident memory climbs to ~230 MB before the first collection runs, although it

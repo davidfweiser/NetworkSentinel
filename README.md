@@ -14,7 +14,7 @@ Three ways to run it:
 
 > **Host-based** intrusion detection and prevention. It detects on its own heuristics and, with Suricata attached (0.6.0), on signature/payload inspection — then enforces in the kernel via `nftables`. It is not an inline network appliance: it protects the machine it runs on, not a segment, and it does not sit in the forwarding path.
 
-Linux port of the original Windows WPF Network Sentinel. Platform layers use `/proc/net`, `ss`, conntrack netlink, `nftables`/`iptables` (elevated via **pkexec**), and XDG data paths. Version **0.7.27**.
+Linux port of the original Windows WPF Network Sentinel. Platform layers use `/proc/net`, `ss`, conntrack netlink, `nftables`/`iptables` (elevated via **pkexec**), and XDG data paths. Version **0.7.28**.
 
 > **Use at your own risk.** Network Sentinel changes your firewall, and with auto-block turned on it blocks addresses by itself. Try it first on a machine you can reach some other way — a local screen or your provider's web console — before you rely on it over SSH. It comes as is, without warranty: see the [MIT license](LICENSE).
 
@@ -809,24 +809,24 @@ first. The build is self-contained — the server needs no .NET runtime.
 
 ```bash
 # build machine
-scp dist/networksentinel-0.7.27-linux-x64.install.sh user@server:
+scp dist/networksentinel-0.7.28-linux-x64.install.sh user@server:
 
 # server
-chmod +x networksentinel-0.7.27-linux-x64.install.sh
-sudo ./networksentinel-0.7.27-linux-x64.install.sh --web-service
+chmod +x networksentinel-0.7.28-linux-x64.install.sh
+sudo ./networksentinel-0.7.28-linux-x64.install.sh --web-service
 ```
 
 Confirm the installer is current before using root:
 
 ```bash
-./networksentinel-0.7.27-linux-x64.install.sh --help
+./networksentinel-0.7.28-linux-x64.install.sh --help
 # Should list: --web-service
 ```
 
 What you get:
 
 - App under `/usr/local`
-- systemd unit `networksentinel-web.service` (starts on boot)
+- systemd unit `networksentinel-web.service` (starts on boot, and restarts the console if it stops answering — [watchdog](#auto-start-on-boot-systemd), 0.7.28)
 - Port **18765** (configurable)
 - Process runs as **your user** (`SUDO_USER`), not as root — **do not** launch daily with `sudo`
 
@@ -871,8 +871,8 @@ sudo ./….install.sh --web-service --port 18765
 ./….install.sh --user --desktop-shortcut    # ~/.local + icon on the Desktop
 
 # classic tarball
-tar xzf networksentinel-0.7.27-linux-x64.tar.gz
-cd networksentinel-0.7.27-linux-x64
+tar xzf networksentinel-0.7.28-linux-x64.tar.gz
+cd networksentinel-0.7.28-linux-x64
 sudo ./install.sh --web-service
 ```
 
@@ -903,6 +903,9 @@ WorkingDirectory=/usr/local/lib/networksentinel
 ExecStart=/usr/local/bin/networksentinel -w ${WEB_PORT}
 Restart=on-failure
 RestartSec=5
+# Restarts the console if it stops answering; see the note below
+WatchdogSec=60
+NotifyAccess=main
 # Caps the GC's young-generation budget; see the note below
 Environment=DOTNET_GCgen0size=0x1A00000
 
@@ -916,6 +919,8 @@ systemctl status networksentinel-web
 ```
 
 **Why `DOTNET_GCgen0size`.** .NET sizes its youngest heap generation from the CPU's L3 cache, and VPS guests often see a server-class cache of hundreds of MB. On such a host the console sits at ~230 MB resident before its first collection, while only ~10 MB of it is live data. Pinning the budget at 26 MB — what a typical desktop CPU gets on its own — keeps it near 130 MB, at the cost of more frequent collections (measured: one every ~9 s, ~2 ms each). The packaged unit sets it too; a `DOTNET_GCgen0size` line in `web.env` overrides it.
+
+**Why `WatchdogSec` (0.7.28).** `Restart=on-failure` only acts when the process exits. A console that hangs instead (0.7.26 and earlier could deadlock with DNS hygiene on) stays "active (running)" while it answers nothing and monitors nothing. With `WatchdogSec=60`, the service pings systemd every 20 s, but only while its monitor keeps finishing poll cycles (none for 2 minutes means stuck) and the lock the console reads its tables under can be taken. When the pings stop, systemd kills the service within a minute and `Restart=on-failure` starts it again, so a hang costs about three minutes instead of lasting until someone notices. The reason goes to the journal (`journalctl -u networksentinel-web`, a line starting `Watchdog:`) and to the status line in `systemctl status`. `NotifyAccess=main` is enough because `networksentinel` execs the app. Delete both lines to turn the watchdog off; run by hand, the app does not ping at all.
 
 User install (no root for the service) after `./install.sh --user --web-service`:
 

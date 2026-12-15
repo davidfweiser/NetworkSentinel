@@ -497,6 +497,8 @@ public sealed class NetworkMonitorService : IDisposable
     {
         if (_loop != null) return;
         _cts = new CancellationTokenSource();
+        // The first cycle is measured from here, so a loop that never finishes one counts too.
+        Interlocked.Exchange(ref _lastCycleTicks, Environment.TickCount64);
         Stats.IsMonitoring = true;
         Stats.StatusText = "Monitoring network stack…";
         if (_authMonitoringEnabled) _authLog.Start();
@@ -711,6 +713,10 @@ public sealed class NetworkMonitorService : IDisposable
                 Stats.StatusText = $"Monitor error: {ex.Message}";
             }
 
+            // A cycle that threw still finished: what the watchdog looks for is a loop
+            // that has stopped coming round, not one that hit an error.
+            Interlocked.Exchange(ref _lastCycleTicks, Environment.TickCount64);
+
             try
             {
                 await WaitForNextCycleAsync(ct);
@@ -742,6 +748,47 @@ public sealed class NetworkMonitorService : IDisposable
         // Returns true on an event, false on timeout — both mean "poll now".
         await _pollWake.WaitAsync(remaining, ct);
     }
+
+    /// <summary>Environment.TickCount64 when the poll loop last finished a cycle (or started).</summary>
+    private long _lastCycleTicks;
+
+    /// <summary>
+    /// What is wrong if the monitor has stopped working, or null when it is fine. For the
+    /// service watchdog: either the poll loop has not finished a cycle for
+    /// <paramref name="maxCycleAge"/> while monitoring is on, or the lock the web console
+    /// reads every table under cannot be taken within <paramref name="lockWait"/>. Both are
+    /// what the DNS/allowlist deadlock looked like from outside: the loop stuck in
+    /// DrainPending, holding the lock every request waited on.
+    /// </summary>
+    public string? DescribeStall(TimeSpan maxCycleAge, TimeSpan lockWait)
+    {
+        var stalled = StallReason(Volatile.Read(ref _loop) != null,
+            Interlocked.Read(ref _lastCycleTicks), Environment.TickCount64, maxCycleAge);
+        if (stalled != null)
+            return stalled;
+
+        if (!System.Threading.Monitor.TryEnter(_sync, lockWait))
+            return $"the monitor's lock has been held for over {lockWait.TotalSeconds:0} s";
+        System.Threading.Monitor.Exit(_sync);
+        return null;
+    }
+
+    /// <summary>
+    /// The poll-loop half of <see cref="DescribeStall"/>. Paused monitoring has no loop to
+    /// fall behind. The wording does not carry the measured age, so a stall that lasts is
+    /// reported once rather than as a new problem on every check.
+    /// </summary>
+    internal static string? StallReason(bool running, long lastCycleTicks, long nowTicks, TimeSpan maxCycleAge)
+    {
+        if (!running)
+            return null;
+        return nowTicks - lastCycleTicks > (long)maxCycleAge.TotalMilliseconds
+            ? $"the monitor's poll loop has not finished a cycle in over {maxCycleAge.TotalSeconds:0} s"
+            : null;
+    }
+
+    /// <summary>The lock behind the console's tables, for tests that hold it.</summary>
+    internal object SyncRootForTests => _sync;
 
     /// <summary>Consumes a pending wake so a stale signal can't skip the next interval.</summary>
     private void DrainWake()
