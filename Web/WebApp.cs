@@ -192,6 +192,13 @@ public sealed class WebApp : IDisposable
     private bool _httpsActive;
     private bool _httpOff;
     private CancellationTokenSource? _cts;
+
+    // Under systemd (WatchdogSec in the unit), a console that stops answering is restarted.
+    // The poll loop normally comes round every 0.5–10 s, so two minutes without a finished
+    // cycle is a hang, not a slow poll; the lock is held for milliseconds per cycle.
+    private static readonly TimeSpan WatchdogMaxPollCycleAge = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan WatchdogLockWait = TimeSpan.FromSeconds(10);
+    private ServiceWatchdog? _watchdog;
     private string _statusMessage = "Web UI ready — monitoring started.";
     private readonly string _appVersion = FormatAppVersion();
 
@@ -258,6 +265,18 @@ public sealed class WebApp : IDisposable
         };
 
         Console.WriteLine("Network Sentinel — headless web UI");
+
+        // Started before anything slow (the allowlist resolves dozens of names), because
+        // systemd's watchdog runs from the moment the process starts.
+        _watchdog = ServiceWatchdog.FromEnvironment(
+            () => _monitor.DescribeStall(WatchdogMaxPollCycleAge, WatchdogLockWait),
+            message => Console.Error.WriteLine(message));
+        if (_watchdog != null)
+        {
+            _watchdog.Start();
+            Console.WriteLine($"systemd watchdog: checking health every {_watchdog.Interval.TotalSeconds:0} s");
+        }
+
         Console.WriteLine("Loading allowlist…");
 
         try
@@ -306,6 +325,9 @@ public sealed class WebApp : IDisposable
         }
         finally
         {
+            // Stops pinging first: a shutdown is not a hang, and systemd stops watching
+            // a unit once it is stopping anyway.
+            _watchdog?.Dispose();
             _monitor.Stop();
             _duckDns.Stop();
             try { await _host.StopAsync(TimeSpan.FromSeconds(3)); } catch { /* ignore */ }
@@ -3170,6 +3192,7 @@ public sealed class WebApp : IDisposable
 
     public void Dispose()
     {
+        _watchdog?.Dispose();
         _cts?.Cancel();
         try { _host?.StopAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult(); } catch { /* ignore */ }
         try { (_host as IDisposable)?.Dispose(); } catch { /* ignore */ }

@@ -440,6 +440,8 @@ Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
 PrivateTmp=true
+WatchdogSec=60
+NotifyAccess=main
 Environment=DOTNET_GCgen0size=0x1A00000
 ReadWritePaths=${DATA_DIR}
 
