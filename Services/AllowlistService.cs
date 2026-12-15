@@ -48,8 +48,14 @@ public sealed class AllowlistService : IDisposable
     public string RemoteFeedUrl { get; set; } = DefaultRemoteUrl;
 
     public AllowlistService()
+        : this(Path.Combine(AppPaths.DataDirectory, "allowlist.json"))
     {
-        LocalDatabasePath = Path.Combine(AppPaths.DataDirectory, "allowlist.json");
+    }
+
+    /// <summary>For tests: a user database somewhere other than the data directory.</summary>
+    internal AllowlistService(string localDatabasePath)
+    {
+        LocalDatabasePath = localDatabasePath;
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("NetworkSentinel/1.0 (allowlist)");
     }
 
@@ -84,6 +90,8 @@ public sealed class AllowlistService : IDisposable
     /// <summary>
     /// Optional watcher invoked with (domain, resolved IPs) after each refresh.
     /// Set by the monitor so DNS poisoning of the never-block list can be detected.
+    /// Invoked with no allowlist lock held, so a watcher may take its own locks and
+    /// call back into <see cref="IsAllowed"/>.
     /// </summary>
     public Action<string, IReadOnlyCollection<string>>? ResolutionObserver { get; set; }
 
@@ -472,19 +480,6 @@ public sealed class AllowlistService : IDisposable
                 foreach (var (domain, ips) in resolvedNow)
                     _domainIps[domain] = new HashSet<string>(ips, StringComparer.OrdinalIgnoreCase);
 
-                // Report every fresh answer to whoever is watching for poisoning. An
-                // allowlisted address is never auto-blocked, so a hijacked lookup here
-                // would grant an attacker permanent immunity — the DNS monitor compares
-                // each answer against the networks the domain has used before.
-                if (ResolutionObserver is { } observe)
-                {
-                    foreach (var (domain, ips) in resolvedNow)
-                    {
-                        try { observe(domain, ips); }
-                        catch { /* a watcher must never break allowlist refresh */ }
-                    }
-                }
-
                 // Drop cached IPs only for domains removed from the allowlist
                 foreach (var gone in _domainIps.Keys.Where(d => !_domains.Contains(d)).ToList())
                     _domainIps.Remove(gone);
@@ -513,6 +508,24 @@ public sealed class AllowlistService : IDisposable
 
             _lastResolveUtc = DateTime.UtcNow;
             RebuildEntryViews();
+
+            // Report every fresh answer to whoever is watching for poisoning. An
+            // allowlisted address is never auto-blocked, so a hijacked lookup here
+            // would grant an attacker permanent immunity — the DNS monitor compares
+            // each answer against the networks the domain has used before.
+            //
+            // Outside _gate: the DNS monitor takes its own lock to record the answer, and
+            // asks IsAllowed (which takes _gate) about every plaintext query it sees.
+            // Reporting from inside _gate took those two locks in the opposite order and
+            // deadlocked the pair, which froze the whole console.
+            if (ResolutionObserver is { } observe)
+            {
+                foreach (var (domain, ips) in resolvedNow)
+                {
+                    try { observe(domain, ips); }
+                    catch { /* a watcher must never break allowlist refresh */ }
+                }
+            }
         }
         finally
         {
