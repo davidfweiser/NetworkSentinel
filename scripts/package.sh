@@ -55,7 +55,7 @@ dotnet publish NetworkSentinel.csproj \
 # release on the line the app targets, and raise MIN_RUNTIME whenever Microsoft ships
 # a new one. .NET 8 reached end of support on 10 November 2026, so the app moved to
 # .NET 10 (LTS, supported to November 2028) in 0.7.25.
-MIN_RUNTIME="10.0.15"
+MIN_RUNTIME="10.0.16"
 
 # True when $1 < $2, comparing major.minor.patch as numbers (a -preview suffix is dropped).
 version_lt() {
