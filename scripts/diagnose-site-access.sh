@@ -190,7 +190,7 @@ if have systemctl; then
         | grep -iE 'error|refus|timeout|upstream|ratelimit' | tail -5 | sed 's/^/    /'
 fi
 if [ -f /opt/AdGuardHome/AdGuardHome.yaml ]; then
-    verdict "setup-dns-filter.sh sets fallback_dns to none deliberately: if the encrypted"
+    verdict "setup-dns-filter.sh never falls back to plaintext DNS: if every encrypted"
     verdict "upstream stalls, names fail rather than leaking in the clear. Intermittent"
     verdict "failures on heavy pages and none on light ones look exactly like that."
 fi

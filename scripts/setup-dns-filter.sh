@@ -22,7 +22,9 @@
 #
 # Options:
 #   --tunnel-iface IFACE   Tunnel interface (default: autodetected wg*/xfrm/ipsec)
-#   --upstream NAME        quad9 (default) | cloudflare | adguard | nextdns:<id>
+#   --upstream NAME        quad9+cloudflare (default) | quad9 | cloudflare | adguard |
+#                          nextdns:<id>. The default asks both and takes the first answer;
+#                          a single name sends every query to that provider alone.
 #   --stray-dns MODE       redirect (default) | reject | allow — what happens to a client
 #                          that ignores the pushed resolver and dials 8.8.8.8 directly
 #   --ui-port PORT         AdGuard web UI port, tunnel-bound only (default: 3000)
@@ -39,7 +41,7 @@ set -euo pipefail
 # Defaults and argument parsing
 # ---------------------------------------------------------------------------
 TUNNEL_IFACE=""
-UPSTREAM_NAME="quad9"
+UPSTREAM_NAME="quad9+cloudflare"
 STRAY_DNS="redirect"
 UI_PORT="3000"
 AGH_VERSION="latest"
@@ -306,14 +308,37 @@ fi
 # DoT rather than DoH: port 853 is identifiable, so the DNS-hygiene monitor can
 # recognise it as encrypted DNS without being told. A DoH upstream on 443 would be
 # indistinguishable from web traffic and would have to be allowlisted by hand.
+#
+# Two providers by default. With one, a stalled connection holds every name that is
+# not cached until AdGuard's 10 s upstream timeout, twice over, while clients give up
+# after 5 s: the resolver looks locked up, though cached names still answer.
+#
+# Both must filter malware, because in parallel mode the first answer wins. Plain
+# 1.1.1.1 does not filter, so it would resolve names Quad9 refuses. Cloudflare's
+# filtering service has to be given by name: its certificate does not cover 1.1.1.2
+# or 1.0.0.2, so tls://1.1.1.2 fails verification.
+#
+# FALLBACK is asked only when every upstream has failed. It is always encrypted
+# (tls://) or empty, never plaintext. Quad9's certificate does cover its addresses,
+# so that entry also works when no name can be bootstrapped.
+#
+# UPSTREAMS, BOOTSTRAP and FALLBACK are comma-separated and go into YAML lists as is.
+FALLBACK=""
 case "$UPSTREAM_NAME" in
-  quad9)      UPSTREAM_URL="tls://dns.quad9.net";        BOOTSTRAP='9.9.9.9, 149.112.112.112' ;;
-  cloudflare) UPSTREAM_URL="tls://security.cloudflare-dns.com"; BOOTSTRAP='1.1.1.2, 1.0.0.2' ;;
-  adguard)    UPSTREAM_URL="tls://dns.adguard-dns.com";  BOOTSTRAP='94.140.14.14, 94.140.15.15' ;;
-  nextdns:*)  UPSTREAM_URL="tls://${UPSTREAM_NAME#nextdns:}.dns.nextdns.io"; BOOTSTRAP='45.90.28.0, 45.90.30.0' ;;
+  quad9+cloudflare)
+    UPSTREAMS='tls://dns.quad9.net, tls://security.cloudflare-dns.com'
+    BOOTSTRAP='9.9.9.9, 149.112.112.112, 1.1.1.2, 1.0.0.2'
+    FALLBACK='tls://149.112.112.112' ;;
+  quad9)
+    UPSTREAMS='tls://dns.quad9.net'
+    BOOTSTRAP='9.9.9.9, 149.112.112.112'
+    FALLBACK='tls://149.112.112.112' ;;
+  cloudflare) UPSTREAMS='tls://security.cloudflare-dns.com'; BOOTSTRAP='1.1.1.2, 1.0.0.2' ;;
+  adguard)    UPSTREAMS='tls://dns.adguard-dns.com';  BOOTSTRAP='94.140.14.14, 94.140.15.15' ;;
+  nextdns:*)  UPSTREAMS="tls://${UPSTREAM_NAME#nextdns:}.dns.nextdns.io"; BOOTSTRAP='45.90.28.0, 45.90.30.0' ;;
   *) die "unknown --upstream: ${UPSTREAM_NAME}" ;;
 esac
-info "upstream: ${UPSTREAM_URL} (encrypted, port 853)"
+info "upstream: ${UPSTREAMS} (encrypted, port 853)"
 
 # --- Port 53 ---------------------------------------------------------------
 # We bind 127.0.0.1:53 and the tunnel address. systemd-resolved's stub sits on
@@ -330,7 +355,7 @@ say ""
 say "Plan:"
 say "  1. install AdGuard Home to ${AGH_DIR}, bound to ${TUNNEL_IP}:53 and 127.0.0.1:53"
 say "  2. filter with the AdGuard base + malware/phishing blocklists"
-say "  3. forward upstream over DoT to ${UPSTREAM_URL}"
+say "  3. forward upstream over DoT to ${UPSTREAMS}"
 say "  4. firewall: accept 53 only from ${TUNNEL_SUBNET}; never from the internet"
 say "  5. stray client DNS (hardcoded 8.8.8.8 etc): ${STRAY_DNS}"
 [[ "$DO_HOST_RESOLV" == "1" ]] && say "  6. point this node's own resolver at it"
@@ -483,18 +508,19 @@ dns:
     - 127.0.0.1
   ratelimit: 40
   refuse_any: true
-  upstream_dns:
-    - ${UPSTREAM_URL}
+  upstream_dns: [${UPSTREAMS}]
   bootstrap_dns: [${BOOTSTRAP}]
-  upstream_mode: load_balance
+  # Ask every upstream at once and take the first answer, so one that stalls cannot
+  # hold a lookup up. load_balance picks one and waits for its timeout.
+  upstream_mode: parallel
   enable_dnssec: true
   cache_size: 8388608
   cache_ttl_min: 60
   cache_optimistic: true
-  # Do not fall back to plaintext when the encrypted upstream fails. Silent fallback
-  # is precisely the failure the DNS-hygiene monitor exists to catch; better a loud
-  # outage than queries quietly leaving in the clear.
-  fallback_dns: []
+  # Encrypted or empty, never plaintext. Silent plaintext fallback is precisely the
+  # failure the DNS-hygiene monitor exists to catch; better a loud outage than
+  # queries quietly leaving in the clear.
+  fallback_dns: [${FALLBACK}]
 filtering:
   protection_enabled: true
   filtering_enabled: true
