@@ -572,6 +572,8 @@ host + tunnel clients -> AdGuard Home (this node) -> [DoT] -> upstream
 
 Queries never leave the node in the clear, and because the resolver is local you keep full visibility while the network sees nothing — the arrangement the section above asks for.
 
+The upstream is DoT to **Quad9 and Cloudflare's malware-filtering service**, asked at the same time, with the first answer winning. With one provider, a stalled connection held every uncached lookup until AdGuard's timeout, twice over, while clients gave up after 5 s, so the resolver looked locked up even though cached names still answered. Both providers filter, because whichever answers first wins and plain `1.1.1.1` would resolve names Quad9 refuses. `-Upstream quad9|cloudflare|adguard|nextdns:<id>` uses a single provider instead. DNS **never falls back to plaintext**: the fallback is Quad9's second address over DoT, or nothing. Silent plaintext fallback is exactly what the **Encrypted DNS stopped** detector exists to catch. A loud outage is better than queries quietly leaving in the clear.
+
 #### Turning it on installs it
 
 **This is the one place the feature is turned on.** Flip the switch with no resolver present and it names everything it is about to change before anything happens:

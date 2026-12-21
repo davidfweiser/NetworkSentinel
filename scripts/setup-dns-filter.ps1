@@ -34,7 +34,9 @@
   omitted.
 
 .PARAMETER Upstream
-  quad9 (default) | cloudflare | adguard | nextdns:<id>
+  quad9+cloudflare (default) | quad9 | cloudflare | adguard | nextdns:<id>
+  The default asks both providers at once and takes the first answer; a single
+  name sends every query to that provider alone.
 
 .PARAMETER UiPort
   AdGuard admin UI port, bound to the tunnel address only. Default 3000.
@@ -64,7 +66,7 @@
 param(
     [string]$ResultPath = "",
     [string]$TunnelAddress = "",
-    [string]$Upstream = "quad9",
+    [string]$Upstream = "quad9+cloudflare",
     [int]$UiPort = 3000,
     [string]$AdminUser = "admin",
     [string]$AdminPassword = "",
@@ -366,14 +368,38 @@ Info "tunnel: $TunnelAddress on $TunnelSubnet$(if ($TunnelAlias) { " ($TunnelAli
 # DoT rather than DoH: port 853 is identifiable, so the DNS-hygiene monitor can
 # recognise it as encrypted DNS without being told. A DoH upstream on 443 would be
 # indistinguishable from web traffic and would have to be allowlisted by hand.
+#
+# Two providers by default. With one, a stalled connection holds every name that is
+# not cached until AdGuard's 10 s upstream timeout, twice over, while clients give up
+# after 5 s: the resolver looks locked up, though cached names still answer.
+#
+# Both must filter malware, because in parallel mode the first answer wins. Plain
+# 1.1.1.1 does not filter, so it would resolve names Quad9 refuses. Cloudflare's
+# filtering service has to be given by name: its certificate does not cover 1.1.1.2
+# or 1.0.0.2, so tls://1.1.1.2 fails verification.
+#
+# Fallback is asked only when every upstream has failed. It is always encrypted
+# (tls://) or empty, never plaintext. Quad9's certificate does cover its addresses,
+# so that entry also works when no name can be bootstrapped.
+$Fallback = @()
 switch -Regex ($Upstream) {
-    '^quad9$'      { $UpstreamUrl = "tls://dns.quad9.net";              $Bootstrap = @("9.9.9.9", "149.112.112.112") }
-    '^cloudflare$' { $UpstreamUrl = "tls://security.cloudflare-dns.com"; $Bootstrap = @("1.1.1.2", "1.0.0.2") }
-    '^adguard$'    { $UpstreamUrl = "tls://dns.adguard-dns.com";        $Bootstrap = @("94.140.14.14", "94.140.15.15") }
-    '^nextdns:.+$' { $UpstreamUrl = "tls://$($Upstream.Substring(8)).dns.nextdns.io"; $Bootstrap = @("45.90.28.0", "45.90.30.0") }
+    '^quad9\+cloudflare$' {
+        $Upstreams = @("tls://dns.quad9.net", "tls://security.cloudflare-dns.com")
+        $Bootstrap = @("9.9.9.9", "149.112.112.112", "1.1.1.2", "1.0.0.2")
+        $Fallback  = @("tls://149.112.112.112")
+    }
+    '^quad9$' {
+        $Upstreams = @("tls://dns.quad9.net")
+        $Bootstrap = @("9.9.9.9", "149.112.112.112")
+        $Fallback  = @("tls://149.112.112.112")
+    }
+    '^cloudflare$' { $Upstreams = @("tls://security.cloudflare-dns.com"); $Bootstrap = @("1.1.1.2", "1.0.0.2") }
+    '^adguard$'    { $Upstreams = @("tls://dns.adguard-dns.com");        $Bootstrap = @("94.140.14.14", "94.140.15.15") }
+    '^nextdns:.+$' { $Upstreams = @("tls://$($Upstream.Substring(8)).dns.nextdns.io"); $Bootstrap = @("45.90.28.0", "45.90.30.0") }
     default        { Die "unknown -Upstream: $Upstream" }
 }
-Info "upstream: $UpstreamUrl (encrypted, port 853)"
+$UpstreamList = $Upstreams -join ", "
+Info "upstream: $UpstreamList (encrypted, port 853)"
 
 # --- Port 53 ---------------------------------------------------------------
 # Refuse to install into a port 53 that is already taken. Finding that out after the
@@ -439,7 +465,7 @@ Say "  1. install AdGuard Home to $InstallDir as the '$ServiceName' service"
 Say "  2. bind DNS to ${TunnelAddress}:53 and 127.0.0.1:53"
 Say "  3. bind the admin UI to ${TunnelAddress}:${UiPort} - reachable over the tunnel only"
 Say "  4. filter with the AdGuard base + malware/phishing blocklists"
-Say "  5. forward upstream over DoT to $UpstreamUrl"
+Say "  5. forward upstream over DoT to $UpstreamList"
 Say "  6. firewall: accept 53 only from $TunnelSubnet; never from the internet"
 Say "  7. stray client DNS (hardcoded 8.8.8.8 etc): $StrayDns"
 if (-not $NoHostResolver) { Say "  8. point this node's own resolver at it" }
@@ -672,15 +698,23 @@ function Invoke-AghApi {
 
 try {
     Invoke-AghApi -Path "/control/dns_config" -Body @{
-        upstream_dns      = @($UpstreamUrl)
+        upstream_dns      = $Upstreams
         bootstrap_dns     = $Bootstrap
+        # Ask every upstream at once and take the first answer, so one that stalls
+        # cannot hold a lookup up. The default, load balancing, picks one and waits
+        # for its timeout.
+        upstream_mode     = "parallel"
+        # Encrypted or empty, never plaintext. Silent plaintext fallback is precisely
+        # the failure the DNS-hygiene monitor exists to catch; better a loud outage
+        # than queries quietly leaving in the clear.
+        fallback_dns      = $Fallback
         protection_enabled = $true
         # Answer only for the tunnel and the host itself. An open resolver on a public
         # address is an amplification reflector, and the firewall rules below are the
         # second layer of the same answer rather than the only one.
         ratelimit         = 40
     } | Out-Null
-    Info "upstream set to $UpstreamUrl over DoT"
+    Info "upstream set to $UpstreamList over DoT, asked in parallel"
 }
 catch {
     Warn "could not set the upstream resolver: $($_.Exception.Message)"
